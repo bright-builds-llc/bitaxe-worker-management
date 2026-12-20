@@ -1,0 +1,4 @@
+{
+ "compilerOptions":{"strict":true,"noEmit":true,"target":"ES2023","module":"Preserve","moduleResolution":"Bundler","types":["bun","vite/client"],"skipLibCheck":true,"jsx":"preserve","jsxImportSource":"solid-js","lib":["DOM","ES2023","DOM.Iterable"]},
+ "include":["src","test","web","scripts/simulate.ts","vite.config.ts"]
+}

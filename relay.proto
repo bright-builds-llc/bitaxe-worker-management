@@ -1,0 +1,30 @@
+syntax = "proto3";
+package bitaxe.relay.v1;
+
+// One binary frame per envelope. Omitted scalar fields have proto3 defaults.
+message Envelope {
+  enum Type {
+    UNKNOWN = 0;
+    CHALLENGE = 1;
+    AUTH = 2;
+    READY = 3;
+    REVOKED = 4;
+    UNPAIRED = 5;
+    TELEMETRY = 6;
+  }
+  Type type = 1;
+  string nonce = 2;
+  string public_key = 3;
+  string signature = 4;
+  uint32 sequence = 5;
+  uint32 hashrate_mh = 6;
+  uint32 power_mw = 7;
+  uint32 temperature_milli_c = 8;
+  uint32 fan_rpm = 9;
+  uint32 accepted = 10;
+  uint32 rejected = 11;
+  uint32 uptime_s = 12;
+  bool mining = 13;
+  string firmware = 14;
+  string model = 15;
+}

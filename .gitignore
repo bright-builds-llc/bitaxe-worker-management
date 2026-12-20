@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.codex/
+data/
+*.sqlite*
+.env*
+.DS_Store
+coverage/

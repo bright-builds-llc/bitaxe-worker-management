@@ -1,3 +1,5 @@
+import { deliver } from "../src/mail";
+import { callback, gateFixture, issue } from "./renewal-helper";
 import { beforeEach, afterEach, expect, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { testServer, sample } from "./helpers";
@@ -181,4 +183,162 @@ test("opting out of hourly history destroys only that owner’s hourly rows", as
   // Assert
   expect(fleet(t.store, owner.id, true).devices[0].points).toHaveLength(0);
   expect(fleet(t.store, owner.id, false).devices[0].points).toHaveLength(1);
+});
+
+test("lapse pauses storage and incidents, preserves export, and allows revocation", async () => {
+  // Arrange
+  t.store.settings.maybeEnforceSubscriptions = true;
+  const owner = t.owner("lapsed@example.invalid");
+  const miner = await pair(owner.cookie, "Prior");
+  const peer = await pair(owner.cookie, "Other");
+  t.advance(37 * day - minute);
+  recordSample(t.store, miner.id, sample);
+  const before = t.store.db.query("SELECT * FROM samples").all();
+  // Act
+  t.advance(minute);
+  recordSample(t.store, miner.id, { ...sample, temperatureMilliC: 90000 });
+  checkOffline(t.store);
+  const summary = fleet(t.store, owner.id, false);
+  const csv = await (await t.api("export", null, owner.cookie)).text();
+  const blocked = await t.api("pair/challenge", {}, owner.cookie);
+  const blockedSubmission = await t.api("pair", miner.body, owner.cookie);
+  const revoked = await t.api("revoke", { id: peer.id }, owner.cookie);
+  // Assert
+  expect(summary.devices.map((d) => d.state)).toEqual(["Paused", "Paused"]);
+  expect(summary.devices.every((d) => d.sample === null)).toBe(true);
+  expect(summary.alerts).toEqual([]);
+  expect(t.store.db.query("SELECT * FROM samples").all()).toEqual(before);
+  expect(csv).toContain("Prior,");
+  expect([blocked.status, blockedSubmission.status, revoked.status]).toEqual([403, 403, 200]);
+});
+
+test("two authenticated relays stay connected through lapse and resume after one renewal", async () => {
+  // Arrange
+  const gate = gateFixture();
+  gate.attach(t);
+  const owner = t.owner("relay@example.invalid");
+  const miners = [await pair(owner.cookie, "Gamma"), await pair(owner.cookie, "Ultra")];
+  t.advance(37 * day);
+  const sockets: WebSocket[] = [];
+  try {
+    for (const miner of miners) {
+      const ws = new WebSocket(`${t.server.url.href.replace(/^http/, "ws")}api/relay`);
+      sockets.push(ws);
+      ws.binaryType = "arraybuffer";
+      const state = await new Promise<Kind>((resolve, reject) => {
+        ws.onerror = () => reject(new Error("relay error"));
+        ws.onmessage = (event) => {
+          const frame = decode(new Uint8Array(event.data));
+          if (frame.type === Kind.Challenge && frame.nonce) {
+            ws.send(
+              encode({
+                type: Kind.Auth,
+                publicKey: miner.publicKey,
+                signature: miner.signature("bitaxe-relay-v1", frame.nonce),
+              }),
+            );
+          } else resolve(frame.type);
+        };
+      });
+      expect(state).toBe(Kind.Ready);
+      ws.send(encode({ type: Kind.Telemetry, ...sample }));
+    }
+    await Bun.sleep(30);
+    expect(t.store.db.query("SELECT * FROM samples").all()).toHaveLength(0);
+    // Act
+    const accepted = await issue(t, owner.cookie);
+    t.advance(2 * minute);
+    expect((await callback(t, accepted)).ok).toBe(true);
+    t.advance(10 * minute);
+    checkOffline(t.store);
+    const before = fleet(t.store, owner.id, false);
+    for (const ws of sockets) ws.send(encode({ type: Kind.Telemetry, ...sample, sequence: 2 }));
+    const read = () => fleet(t.store, owner.id, false);
+    for (let i = 0; i < 50 && read().devices.some((d) => !d.seen); i++) await Bun.sleep(10);
+    // Assert
+    expect(before.devices.map((d) => d.state)).toEqual(["Waiting", "Waiting"]);
+    expect(before.alerts).toHaveLength(1);
+    expect(before.alerts[0].message).toContain("renewal");
+    expect(read().subscription.expiresAt).toBe(accepted.acceptedAtUnixSeconds * 1000 + 30 * day);
+    expect(read().devices.every((d) => d.state === "Online" && d.sample?.sequence === 2)).toBe(true);
+    expect(read().devices.every((d) => d.points.length === 1)).toBe(true);
+    expect(read().alerts).toHaveLength(1);
+  } finally {
+    for (const ws of sockets) ws.close();
+    gate.close();
+  }
+});
+
+test("monitoring keeps the peer fresh across an isolated relay outage without crediting telemetry", async () => {
+  // Arrange
+  const owner = t.owner("active@example.invalid");
+  const first = await pair(owner.cookie, "A");
+  const second = await pair(owner.cookie, "B");
+  const before = fleet(t.store, owner.id, false).subscription;
+  recordSample(t.store, first.id, sample);
+  // Act
+  for (let sequence = 1; sequence <= 31; sequence++) {
+    recordSample(t.store, second.id, { ...sample, sequence });
+    checkOffline(t.store);
+    t.advance(10000);
+  }
+  const stale = fleet(t.store, owner.id, false);
+  recordSample(t.store, first.id, { ...sample, accepted: 0, rejected: 0 });
+  const after = fleet(t.store, owner.id, false);
+  // Assert
+  expect(stale.devices.find((d) => d.id === second.id)?.state).toBe("Online");
+  expect(stale.devices.find((d) => d.id === first.id)?.state).toBe("Offline");
+  expect(after.alerts).toHaveLength(2);
+  expect(after.devices.find((d) => d.id === first.id)).toMatchObject({
+    reconnects: 1,
+    counterResets: 1,
+    state: "Online",
+  });
+  expect(after.subscription.expiresAt).toBe(before.expiresAt);
+  expect(after.subscription.receipts).toHaveLength(0);
+});
+
+test("unknown temperature never invents a reading or a temperature recovery", async () => {
+  // Arrange
+  const owner = t.owner("temperature@example.invalid");
+  const miner = await pair(owner.cookie);
+  recordSample(t.store, miner.id, { ...sample, temperatureMilliC: 80000 });
+  // Act
+  recordSample(t.store, miner.id, { ...sample, sequence: 2, temperatureMilliC: 0 });
+  const result = fleet(t.store, owner.id, false);
+  // Assert
+  expect(result.devices[0].points[0].temp).toBeNull();
+  expect(result.alerts).toHaveLength(1);
+  expect(result.devices[0].hot).toBe(true);
+});
+
+test("automatic enforcement stays off until explicitly enabled", async () => {
+  // Arrange
+  const owner = t.owner("observer@example.invalid");
+  t.advance(40 * day);
+  // Act
+  const device = await pair(owner.cookie);
+  recordSample(t.store, device.id, sample);
+  const result = fleet(t.store, owner.id, false);
+  // Assert
+  expect(result.subscription.paused).toBe(false);
+  expect(result.devices[0].state).toBe("Online");
+});
+
+test("a queued device alert cannot send once monitoring lapses", async () => {
+  // Arrange
+  const owner = t.owner("suppression@example.invalid");
+  t.store.settings.maybeEnforceSubscriptions = true;
+  const miner = await pair(owner.cookie);
+  t.advance(37 * day - minute);
+  recordSample(t.store, miner.id, { ...sample, temperatureMilliC: 80000 });
+  let attempts = 0;
+  // Act
+  t.advance(minute);
+  await deliver(t.store, async () => {
+    attempts++;
+  });
+  // Assert
+  expect(attempts).toBe(0);
+  expect(t.store.db.query("SELECT * FROM outbox").all()).toHaveLength(0);
 });

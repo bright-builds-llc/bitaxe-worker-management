@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 export const minute = 60_000,
   hour = 60 * minute,
   day = 24 * hour;
+export const trialDuration = 30 * day;
 export const randomId = () => randomBytes(32).toString("base64url");
 export const digest = (s: string) => createHash("sha256").update(s).digest("base64url");
 export const equal = (a: string, b: string) =>
@@ -34,12 +35,22 @@ export interface Settings {
   dbPath: string;
   grantSecret: string;
   maybeRecipient?: string;
+  maybeRenewalOrigin?: string;
+  maybeRenewalAudience?: string;
+  maybeStopRenewals?: boolean;
+  maybeEnforceSubscriptions?: boolean;
   now: () => number;
 }
 export function openStore(settings: Settings) {
   const db = new Database(settings.dbPath, { create: true, strict: true });
   db.exec(readFileSync(new URL("schema.sql", import.meta.url), "utf8"));
   const { now } = settings;
+  // Enrolled pilot accounts get one trial on migration. Pending signups start at enrollment.
+  db.run(
+    `INSERT INTO subscriptions(owner,expires)
+    SELECT id,? FROM accounts WHERE credential IS NOT NULL ON CONFLICT(owner) DO NOTHING`,
+    [now() + trialDuration],
+  );
   function challenge(purpose: string, binding: string) {
     const nonce = randomId();
     db.run("INSERT INTO challenges VALUES(?,?,?,?)", [nonce, purpose, binding, now() + 3 * minute]);
@@ -62,6 +73,8 @@ export function openStore(settings: Settings) {
       now(),
     ]);
     db.run("DELETE FROM alerts WHERE at<?", [now() - 30 * day]);
+    db.run("DELETE FROM service_notices WHERE at<?", [now() - 30 * day]);
+    db.run("UPDATE devices SET latest=NULL WHERE latest IS NOT NULL AND seen<?", [now() - day]);
     db.run("DELETE FROM samples WHERE (period=? AND bucket<?) OR (period=? AND bucket<?)", [
       minute,
       now() - day,

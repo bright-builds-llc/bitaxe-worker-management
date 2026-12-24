@@ -1,3 +1,4 @@
+import { Subscription } from "./subscription";
 import { createSignal, createMemo, For, Show, onMount, onCleanup } from "solid-js";
 import { type Device, type Fleet, type Profile, passkey, pairUsb, request } from "./api";
 import { Chart, format, metrics, type Metric } from "./chart";
@@ -18,16 +19,24 @@ function latest(device: Device) {
           {device.state === "Online" ? (s?.mining ? "Mining" : "Idle") : device.state}
         </span>
         <small>{age}</small>
+        <Show when={s}>
+          <small>
+            #{s?.sequence} · {device.reconnects} reconnects
+          </small>
+        </Show>
       </td>
       <td data-label="GH/s">{rate === null ? "—" : format(rate)}</td>
       <td data-label="Power (W)">{watts === null ? "—" : format(watts)}</td>
       <td data-label="J/TH">{watts !== null && rate ? format((1000 * watts) / rate) : "—"}</td>
       <td data-label="Temperature (°C)" classList={{ warn: device.hot }}>
-        {s ? format(s.temperatureMilliC / 1000) : "—"}
+        {s?.temperatureMilliC ? format(s.temperatureMilliC / 1000) : "—"}
       </td>
       <td data-label="Fan RPM">{s ? format(s.fanRpm) : "—"}</td>
       <td data-label="Accepted / Rejected">
         {s ? `${format(s.accepted)} / ${format(s.rejected)}` : "—"}
+        <Show when={device.counterResets}>
+          <small>{device.counterResets} counter resets</small>
+        </Show>
       </td>
     </>
   );
@@ -189,7 +198,12 @@ export function Dashboard(props: { profile: Profile; logout: () => void }) {
           <button type="button" onClick={props.logout}>
             Sign out
           </button>
-          <button type="button" class="primary" onClick={() => setPairing(true)}>
+          <button
+            type="button"
+            class="primary"
+            disabled={!data() || data()?.subscription.paused}
+            onClick={() => setPairing(true)}
+          >
             + Pair miner
           </button>
         </div>
@@ -204,7 +218,10 @@ export function Dashboard(props: { profile: Profile; logout: () => void }) {
         </p>
       </Show>
       <p role="alert">{problem()}</p>
-      <Show when={pairing()}>
+      <Show when={data()}>
+        {(value) => <Subscription account={value().subscription} refresh={refresh} />}
+      </Show>
+      <Show when={pairing() && !data()?.subscription.paused}>
         <Pair
           cancel={() => setPairing(false)}
           done={() => {
@@ -216,25 +233,27 @@ export function Dashboard(props: { profile: Profile; logout: () => void }) {
       <Show when={data()} fallback={<p>Loading fleet…</p>}>
         {(value) => (
           <>
-            <section class="stats">
-              <For
-                each={[
-                  ["Online", `${current().length} / ${value().devices.length}`, "miners"],
-                  ["Hashrate", format(totalRate()), "TH/s"],
-                  ["Power", format(totalPower()), "W"],
-                  ["Efficiency", totalRate() ? format(totalPower() / totalRate()) : "—", "J/TH"],
-                ]}
-              >
-                {(stat) => (
-                  <div>
-                    <small>{stat[0]}</small>
-                    <strong>
-                      {stat[1]} <em>{stat[2]}</em>
-                    </strong>
-                  </div>
-                )}
-              </For>
-            </section>
+            <Show when={!value().subscription.paused}>
+              <section class="stats">
+                <For
+                  each={[
+                    ["Online", `${current().length} / ${value().devices.length}`, "miners"],
+                    ["Hashrate", format(totalRate()), "TH/s"],
+                    ["Power", format(totalPower()), "W"],
+                    ["Efficiency", totalRate() ? format(totalPower() / totalRate()) : "—", "J/TH"],
+                  ]}
+                >
+                  {(stat) => (
+                    <div>
+                      <small>{stat[0]}</small>
+                      <strong>
+                        {stat[1]} <em>{stat[2]}</em>
+                      </strong>
+                    </div>
+                  )}
+                </For>
+              </section>
+            </Show>
             <section class="panel">
               <div class="row">
                 <h2>Performance</h2>
@@ -283,6 +302,7 @@ export function Dashboard(props: { profile: Profile; logout: () => void }) {
               <div class="row">
                 <label class="check">
                   <input
+                    disabled={value().subscription.paused && !hourly()}
                     type="checkbox"
                     checked={hourly()}
                     onChange={(e) => {
@@ -360,7 +380,11 @@ export function Dashboard(props: { profile: Profile; logout: () => void }) {
                   Mark all read
                 </button>
               </div>
-              <p>In-app and email alerts after 5 minutes offline or at 75 °C.</p>
+              <p>
+                {value().subscription.paused
+                  ? "Device alerts are paused until renewal."
+                  : "In-app and email alerts after 5 minutes offline or at 75 °C."}
+              </p>
               <For each={alerts()} fallback={<small>No alerts in the last 30 days.</small>}>
                 {(a) => (
                   <div class="row notice">

@@ -1,3 +1,4 @@
+import { term } from "./terms";
 import { type Store, minute } from "./store";
 
 export interface Letter {
@@ -48,6 +49,10 @@ export async function deliver(store: Store, send: (letter: Letter) => Promise<vo
     )
     .get(now() + minute, now(), now(), attempts);
   if (!letter) return;
+  if (!canDeliver(store, letter.id)) {
+    db.run("DELETE FROM outbox WHERE id=?", [letter.id]);
+    return;
+  }
   db.run("UPDATE outbox SET next=? WHERE id=?", [now() + minute * letter.attempts, letter.id]);
   try {
     await send(letter);
@@ -59,4 +64,17 @@ export async function deliver(store: Store, send: (letter: Letter) => Promise<vo
         : "Mail delivery uncertain. Retry uses the same idempotency key.",
     );
   }
+}
+
+function canDeliver(store: Store, id: string) {
+  const maybeMiner = store.db
+    .query<{ owner: string }, [string]>(
+      "SELECT owner FROM devices JOIN outbox ON devices.id=outbox.device WHERE outbox.id=?",
+    )
+    .get(id);
+  if (maybeMiner) return !term(store, maybeMiner.owner).paused;
+  const maybeNotice = store.db
+    .query<{ kind: string }, [string]>("SELECT kind FROM service_notices WHERE id=?")
+    .get(id);
+  return !maybeNotice || maybeNotice.kind === "receipt" || !!store.settings.maybeEnforceSubscriptions;
 }

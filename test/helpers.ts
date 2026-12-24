@@ -1,3 +1,4 @@
+import { grantTrial } from "../src/terms";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { start } from "../src/server";
 import { digest, randomId } from "../src/store";
@@ -61,6 +62,7 @@ export function testServer(dbPath = ":memory:") {
       email,
       id,
     ]);
+    grantTrial(svc.store, id);
     svc.store.db.run("INSERT INTO sessions(digest,account,expires,fresh_until) VALUES(?,?,?,?)", [
       digest(token),
       id,

@@ -1,3 +1,7 @@
+import { acceptRenewal, subscription } from "./subscription";
+import { checkNotices } from "./notices";
+import { requireMonitoring } from "./terms";
+import { beginRenewal, reconcile, validateRenewalOrigin } from "./renewal";
 import { join } from "node:path";
 import {
   type Settings,
@@ -64,10 +68,11 @@ function state(store: Store, session: Session) {
 }
 async function post(store: Store, req: Request, path: string, disconnect: (id: string) => void) {
   requireValue(req.headers.get("content-type")?.split(";")[0] === "application/json");
-  const internal = path === "/api/internal/grants";
+  const internal = path === "/api/internal/grants" || path === "/api/internal/renewals";
   if (!internal)
     requireValue(req.headers.get("origin") === store.settings.origin, "Unexpected origin", 403);
   const body = object(await req.json().catch(() => null));
+  if (path === "/api/internal/renewals") return json(acceptRenewal(store, req.headers, body));
   if (internal) return json(acceptGrant(store, req.headers.get("authorization") ?? "", body));
   const session = sessionFor(store, req);
   switch (path) {
@@ -89,9 +94,18 @@ async function post(store: Store, req: Request, path: string, disconnect: (id: s
       store.db.run("DELETE FROM sessions WHERE digest=?", [session.digest]);
       return cookie(store, "");
   }
-  const { id } = authenticated(store, session, path.startsWith("/api/pair") || path === "/api/revoke");
+  const { id } = authenticated(
+    store,
+    session,
+    path.startsWith("/api/pair") || path === "/api/revoke" || path === "/api/renewals",
+  );
   switch (path) {
+    case "/api/renewals":
+      return json(await beginRenewal(store, id, body), 201);
+    case "/api/renewals/status":
+      return json(await reconcile(store, id));
     case "/api/pair/challenge":
+      requireMonitoring(store, id);
       return json({ nonce: store.challenge("pair", session.digest), host: store.host });
     case "/api/pair":
       return json(bindDevice(store, id, session.digest, body));
@@ -103,10 +117,12 @@ async function post(store: Store, req: Request, path: string, disconnect: (id: s
     }
     case "/api/history":
       requireValue(typeof body.enabled === "boolean");
+      if (body.enabled) requireMonitoring(store, id);
       setRetention(store, id, body.enabled);
       return json({});
     case "/api/alerts/seen":
       store.db.run("UPDATE alerts SET seen=1 WHERE owner=?", [id]);
+      store.db.run("UPDATE service_notices SET seen=1 WHERE owner=?", [id]);
       return json({});
     default:
       return json({ error: "Unknown route" }, 404);
@@ -116,6 +132,8 @@ async function post(store: Store, req: Request, path: string, disconnect: (id: s
 function get(store: Store, req: Request, url: URL) {
   if (url.pathname === "/api/health") return json({ ok: true });
   if (url.pathname === "/api/session") return json(state(store, sessionFor(store, req)));
+  if (url.pathname === "/api/subscription")
+    return json(subscription(store, authenticated(store, sessionFor(store, req)).id));
   if (url.pathname === "/api/fleet" || url.pathname === "/api/export") {
     const user = authenticated(store, sessionFor(store, req));
     const summary = fleet(store, user.id, !!user.hourly && url.searchParams.get("period") === "30d");
@@ -153,6 +171,7 @@ export function start(
     "Expected a secure origin",
   );
   requireValue(settings.grantSecret.length >= 32, "A random BWG_GRANT_SECRET is required");
+  if (settings.maybeRenewalOrigin) validateRenewalOrigin(settings.maybeRenewalOrigin);
   const store = openStore(settings);
   const { websocket, disconnect } = relay(store);
   const counts = new Map<string, number>();
@@ -160,6 +179,7 @@ export function start(
   const cleanup = setInterval(() => {
     store.prune();
     checkOffline(store);
+    checkNotices(store);
   }, minute);
   const mail = maybeMail
     ? setInterval(() => {
@@ -167,6 +187,7 @@ export function start(
       }, 1000)
     : undefined;
   store.prune();
+  checkNotices(store);
   const server = Bun.serve<Peer>({
     port,
     hostname,

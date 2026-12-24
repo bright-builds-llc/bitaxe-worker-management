@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
+import { createServer as httpServer } from "node:http";
 import { generateKeyPairSync, sign, randomBytes, createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
@@ -17,10 +18,53 @@ await new Promise((resolve) => listener.close(resolve));
 const origin = `http://localhost:${port}`;
 const secret = randomBytes(32).toString("base64url");
 const dbPath = join(temp, "test.sqlite");
+const gate = httpServer(async (req, res) => {
+  if (
+    req.url !== "/subscription-renewal/challenge" ||
+    req.headers.authorization !== `Bearer ${secret}`
+  ) {
+    res.writeHead(403).end();
+    return;
+  }
+  let text = "";
+  for await (const chunk of req) text += chunk;
+  const body = JSON.parse(text);
+  res.writeHead(201, { "Content-Type": "application/json" }).end(
+    JSON.stringify({
+      action_reference: body.actionReference,
+      action_policy: body.policyId,
+      claimant_key: body.claimantKey,
+      relying_service_audience: origin,
+      expires_at_unix_seconds: body.createdAtUnixSeconds + 900,
+      work_requirement: { expected_hashes: String(2 ** 46) },
+      pool_offers: {
+        offers: [
+          {
+            offer_id: "hydrapool_regtest_browser",
+            endpoint: "stratum+ssl://pool.example.invalid:3334/",
+            payout_requirements: { accepted_destination_types: ["bitcoin_regtest_address"] },
+            reward_policy: {
+              selected_destination_basis_points: 9790,
+              service_fee_basis_points: 210,
+              pool_fee_basis_points: 0,
+              service_destination: "bcrt1fixture",
+              accepted_work_creates_revenue_claim: false,
+              creates_custodial_balance: false,
+            },
+          },
+        ],
+      },
+    }),
+  );
+});
+await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
 const server = spawn("bun", ["src/main.ts"], {
   env: {
     ...process.env,
     BWG_GRANT_SECRET: secret,
+    BWG_RENEWAL_ORIGIN: `http://127.0.0.1:${gate.address().port}`,
+    BWG_RENEWAL_AUDIENCE: origin,
+    BWG_ENFORCE_SUBSCRIPTIONS: "1",
     PUBLIC_ORIGIN: origin,
     PORT: String(port),
     BIND_ADDRESS: "127.0.0.1",
@@ -153,6 +197,9 @@ try {
   await page.getByRole("button", { name: "Verify email" }).click();
   await page.getByRole("button", { name: "Create passkey" }).click();
   await page.getByText("Your fleet").waitFor();
+  await page.getByText("30-day trial").waitFor();
+  const trial = db.prepare("SELECT expires FROM subscriptions").get().expires;
+  assert(Math.abs(trial - Date.now() - 30 * 86400000) < 60000);
   for (const name of ["Workshop", "Studio"]) {
     await page.getByRole("button", { name: "+ Pair miner" }).click();
     await page.getByLabel("Miner name").fill(name);
@@ -236,6 +283,92 @@ try {
   });
   await page.screenshot({ path: ".codex/checks/mobile.png" });
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  // Only the disposable trial changes. Keep passkey verification and account routing real.
+  db.prepare("UPDATE subscriptions SET expires=?").run(Date.now() - 8 * 86400000);
+  await page.reload();
+  await page.getByText("Monitoring paused", { exact: true }).waitFor();
+  assert(await page.getByRole("button", { name: "+ Pair miner" }).isDisabled());
+  await ctx.route("**/reference/subscription-renewal.html", (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: "<title>Isolated renewal handoff</title>",
+    }),
+  );
+  await page.getByRole("button", { name: "Renew account" }).click();
+  const [work] = await Promise.all([
+    ctx.waitForEvent("page", { timeout: 7000 }),
+    page.getByRole("link", { name: "Review terms in Gate", exact: false }).click(),
+  ]);
+  await work.waitForLoadState();
+  assert.equal(work.url(), origin + "/reference/subscription-renewal.html");
+  const intent = await work.evaluate(async (claimantKey) => {
+    const response = await fetch("/api/renewals", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ claimantKey }),
+    });
+    if (response.status !== 201) throw new Error("Expected active intent");
+    return response.json();
+  }, publicKey);
+  await page.clock.install();
+  await page.reload();
+  await page.getByRole("button", { name: "Check renewal" }).waitFor();
+  const progress = page.getByRole("progressbar", { name: "Work reported by Gate tab" });
+  await work.evaluate((actionReference) => {
+    const channel = new BroadcastChannel("bwg.renewal.progress.v1");
+    const update = { actionReference, verifiedHashes: String(2 ** 45), worker: "Gamma 601" };
+    channel.postMessage(update);
+    channel.postMessage({ ...update, actionReference: "wrong", worker: "Unexpected" });
+    channel.postMessage({ ...update, verifiedHashes: String(2 ** 46 + 1), worker: "Overflow" });
+    channel.close();
+  }, intent.action_reference);
+  await page.getByText("Gate tab report · Gamma 601").waitFor();
+  assert.equal(await progress.getAttribute("value"), String(2 ** 45));
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM renewal_receipts").get().n, 0);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.clock.fastForward(30_000);
+  await progress.waitFor();
+  await page.clock.fastForward(15_100);
+  await progress.waitFor({ state: "detached" });
+  await work.evaluate((actionReference) => {
+    const channel = new BroadcastChannel("bwg.renewal.progress.v1");
+    channel.postMessage({ actionReference, verifiedHashes: String(2 ** 46), worker: "Gamma 601" });
+    channel.close();
+  }, intent.action_reference);
+  await progress.waitFor();
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM renewal_receipts").get().n, 0);
+  await work.close();
+  const result = {
+    actionReference: intent.action_reference,
+    claimantKeyThumbprint: thumb,
+    redemptionId: `redemption_${randomBytes(16).toString("hex")}`,
+    acceptedAtUnixSeconds: Math.floor(Date.now() / 1000),
+    policyId: "subscription_renewal_v1",
+    environment: "regtest",
+  };
+  for (let i = 0; i < 2; i++) {
+    const response = await fetch(`${origin}/api/internal/renewals`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${secret}`,
+        "Idempotency-Key": result.actionReference,
+      },
+      body: JSON.stringify(result),
+    });
+    assert.equal(response.status, 200);
+  }
+  await page.clock.fastForward(10_100);
+  await progress.waitFor({ state: "detached" });
+  await page.getByText("Renewal receipts (1)").click();
+  await page.getByText("verified expected hashes", { exact: false }).waitFor();
+  assert(await page.getByRole("button", { name: "+ Pair miner" }).isEnabled());
+  assert.equal(await page.locator("tbody tr").count(), 2);
+  assert.equal(
+    db.prepare("SELECT expires FROM subscriptions").get().expires,
+    result.acceptedAtUnixSeconds * 1000 + 30 * 86400000,
+  );
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await page.getByText("Sign out").click();
   await page.getByText("Sign in with a passkey").click();
   await page.getByText("Your fleet").waitFor();
@@ -244,11 +377,12 @@ try {
   await page.waitForFunction(() => document.querySelectorAll("tbody tr").length === 1);
   assert.deepEqual(issues, []);
   console.log(
-    "Browser verified email, passkey registration and login, two signed pairings, scoped CSV, mobile width and revocation.",
+    "Browser verified email, passkey registration and login, two signed pairings, scoped CSV, mobile width, lapse, passkey renewal handoff, Gate tab progress and expiry, synthetic receipt replay and revocation.",
   );
 } finally {
   await browser?.close();
   db?.close();
   server.kill();
+  gate.close();
   rmSync(temp, { recursive: true });
 }

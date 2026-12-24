@@ -473,3 +473,35 @@ code {
     overflow-wrap: anywhere;
   }
 }
+.subscription .term {
+  display: flex;
+  gap: 12px 44px;
+  flex-wrap: wrap;
+  margin: 12px 0;
+}
+.subscription p {
+  margin-top: 8px;
+}
+.subscription details {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+.subscription summary {
+  color: var(--mint);
+  cursor: pointer;
+}
+.subscription .notice {
+  display: grid;
+  gap: 4px;
+}
+.gate-progress {
+  display: grid;
+  gap: 5px;
+  overflow-wrap: anywhere;
+  margin-top: 12px;
+}
+.gate-progress progress {
+  width: 100%;
+  accent-color: var(--mint);
+}

@@ -1,3 +1,5 @@
+import { subscription } from "./subscription";
+import { term, requireMonitoring } from "./terms";
 import { type Store, randomId, minute, hour, day, requireValue, field } from "./store";
 import { queue } from "./mail";
 import { type Sample, proveDevice } from "./protocol";
@@ -13,11 +15,12 @@ interface Device {
   hot: number;
   revoked: number | null;
 }
-type Point = { bucket: number; hashrate: number; power: number; temp: number; fan: number };
+type Point = { bucket: number; hashrate: number; power: number; temp: number | null; fan: number };
 const offlineMs = 5 * minute,
   staleMs = 45_000,
   highMilliC = 75_000;
 export function bindDevice(store: Store, owner: string, session: string, body: Record<string, unknown>) {
+  requireMonitoring(store, owner);
   const nonce = store.consume(body.nonce, "pair", session);
   const key = proveDevice("pair", store.host, nonce, {
     publicKey: body.publicKey,
@@ -45,6 +48,7 @@ export function revoke(store: Store, owner: string, id: string) {
     );
     requireValue(changes === 1, "No such miner", 404);
     db.run("DELETE FROM samples WHERE device=?", [id]);
+    db.run("DELETE FROM relay_activity WHERE device=?", [id]);
     db.run("DELETE FROM alerts WHERE device=?", [id]);
     db.run("DELETE FROM outbox WHERE device=?", [id]);
   }).immediate();
@@ -77,6 +81,8 @@ export function checkOffline(store: Store) {
       )
       .all(now() - offlineMs);
     for (const device of stale) {
+      const current = term(store, device.owner);
+      if (current.paused || (current.resumeAfter > device.paired && device.seen === null)) continue;
       db.run("UPDATE devices SET offline=1 WHERE id=?", [device.id]);
       alert(store, device, "has been offline for 5 minutes");
     }
@@ -92,10 +98,20 @@ export function recordSample(store: Store, id: string, sample: Sample) {
       )
       .get(id);
     requireValue(device);
+    if (term(store, device.owner).paused) return;
+    const maybePrevious = device.latest ? (JSON.parse(device.latest) as Sample) : null;
+    const counterReset =
+      maybePrevious &&
+      (sample.accepted < maybePrevious.accepted || sample.rejected < maybePrevious.rejected);
+    db.run(
+      `INSERT INTO relay_activity(device,reconnects,counter_resets) VALUES(?,?,?)
+      ON CONFLICT(device) DO UPDATE SET reconnects=reconnects+excluded.reconnects,counter_resets=counter_resets+excluded.counter_resets`,
+      [id, Number(device.seen !== null && sample.sequence === 1), Number(!!counterReset)],
+    );
     if (device.offline) alert(store, device, "is back online");
     const hot =
       sample.temperatureMilliC >= highMilliC ||
-      (!!device.hot && sample.temperatureMilliC > highMilliC - 5000);
+      (!!device.hot && (sample.temperatureMilliC === 0 || sample.temperatureMilliC > highMilliC - 5000));
     if (hot && !device.hot) alert(store, device, "reached the 75 °C alert threshold");
     if (!hot && device.hot) alert(store, device, "has cooled to 70 °C or below");
     db.run("UPDATE devices SET latest=?,seen=?,offline=0,hot=? WHERE id=?", [
@@ -106,16 +122,17 @@ export function recordSample(store: Store, id: string, sample: Sample) {
     ]);
     for (const period of device.hourly ? [minute, hour] : [minute]) {
       const bucket = Math.floor(now() / period) * period;
+      // The relay uses zero for unavailable temperature. Omit incomplete buckets.
       db.run(
         `INSERT INTO samples VALUES(?,?,?,1,?,?,?,?) ON CONFLICT(device,period,bucket)
- DO UPDATE SET count=count+1,hashrate=hashrate+excluded.hashrate,power=power+excluded.power,temp=temp+excluded.temp,fan=fan+excluded.fan`,
+ DO UPDATE SET count=count+1,hashrate=hashrate+excluded.hashrate,power=power+excluded.power,temp=CASE WHEN temp<0 OR excluded.temp<0 THEN -1 ELSE temp+excluded.temp END,fan=fan+excluded.fan`,
         [
           id,
           bucket,
           period,
           sample.hashrateMh / 1000,
           sample.powerMw / 1000,
-          sample.temperatureMilliC / 1000,
+          sample.temperatureMilliC ? sample.temperatureMilliC / 1000 : -1,
           sample.fanRpm,
         ],
       );
@@ -137,29 +154,46 @@ export function setRetention(store: Store, owner: string, enabled: boolean) {
 
 export function fleet(store: Store, owner: string, hourly: boolean) {
   const { now, db } = store;
+  const access = subscription(store, owner);
   const devices = db
-    .query<Device, [string]>("SELECT * FROM devices WHERE owner=? AND revoked IS NULL ORDER BY paired")
+    .query<Device & { reconnects: number; counterResets: number }, [string]>(
+      `SELECT devices.*, coalesce(reconnects,0) AS reconnects, coalesce(counter_resets,0) AS counterResets
+      FROM devices LEFT JOIN relay_activity ON devices.id=relay_activity.device
+      WHERE owner=? AND revoked IS NULL ORDER BY paired`,
+    )
     .all(owner);
   const period = hourly ? hour : minute;
   const history = db.query<Point, [string, number, number]>(
-    `SELECT bucket,hashrate/count AS hashrate,power/count AS power,temp/count AS temp,fan/count AS fan FROM samples WHERE device=? AND period=? AND bucket>=? ORDER BY bucket`,
+    `SELECT bucket,hashrate/count AS hashrate,power/count AS power,CASE WHEN temp>0 THEN temp ELSE NULL END/count AS temp,fan/count AS fan FROM samples WHERE device=? AND period=? AND bucket>=? ORDER BY bucket`,
   );
   const alerts = db
-    .query<{ id: string; at: number; seen: number; message: string }, [string]>(
-      "SELECT id,at,seen,message FROM alerts WHERE owner=? ORDER BY at DESC LIMIT 100",
+    .query<{ id: string; at: number; seen: number; message: string }, [string, string]>(
+      `SELECT id,at,seen,message FROM alerts WHERE owner=? UNION ALL
+      SELECT id,at,seen,message FROM service_notices WHERE owner=? ORDER BY at DESC LIMIT 100`,
     )
-    .all(owner);
+    .all(owner, owner);
   return {
     alerts,
+    subscription: access,
     now: now(),
     period,
-    devices: devices.map(({ id, label, seen, latest, offline, hot }) => ({
+    devices: devices.map(({ id, label, seen, latest, offline, hot, reconnects, counterResets }) => ({
+      reconnects,
+      counterResets,
       id,
       label,
       seen,
-      hot: !!hot,
-      state: offline ? "Offline" : !seen ? "Waiting" : now() - seen > staleMs ? "Stale" : "Online",
-      sample: latest ? (JSON.parse(latest) as Sample) : null,
+      hot: !access.paused && !!hot,
+      state: access.paused
+        ? "Paused"
+        : offline
+          ? "Offline"
+          : !seen
+            ? "Waiting"
+            : now() - seen > staleMs
+              ? "Stale"
+              : "Online",
+      sample: !access.paused && latest ? (JSON.parse(latest) as Sample) : null,
       points: history.all(id, period, now() - (hourly ? 30 * day : day)),
     })),
   };

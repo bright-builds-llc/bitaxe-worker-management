@@ -1,3 +1,4 @@
+import { grantTrial } from "./terms";
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -76,13 +77,18 @@ async function register(store: Store, session: Session, body: Record<string, unk
   }).catch(() => null);
   requireValue(verified?.verified, "Passkey registration failed", 403);
   const key = verified.registrationInfo.credential;
-  const { changes } = store.db.run(
-    "UPDATE accounts SET credential=?,public_key=?,counter=? WHERE id=? AND credential IS NULL",
-    [key.id, Buffer.from(key.publicKey).toString("base64url"), key.counter, account.id],
-  );
-  requireValue(changes === 1, "Passkey already enrolled", 409);
-  store.db.run("DELETE FROM sessions WHERE account=?", [account.id]);
-  return account.id;
+  return store.db
+    .transaction(() => {
+      const { changes } = store.db.run(
+        "UPDATE accounts SET credential=?,public_key=?,counter=? WHERE id=? AND credential IS NULL",
+        [key.id, Buffer.from(key.publicKey).toString("base64url"), key.counter, account.id],
+      );
+      requireValue(changes === 1, "Passkey already enrolled", 409);
+      grantTrial(store, account.id);
+      store.db.run("DELETE FROM sessions WHERE account=?", [account.id]);
+      return account.id;
+    })
+    .immediate();
 }
 
 async function login(store: Store, session: Session, body: Record<string, unknown>) {

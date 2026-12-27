@@ -5,7 +5,10 @@ import { policy } from "../src/terms";
 type Post = Record<string, unknown>;
 export function gateFixture() {
   const requests: Post[] = [];
-  const state: { outcome: Post; changes: Post } = { outcome: { state: "pending" }, changes: {} };
+  const state: { outcome: Post; changes: Post; maybeBeforeStatus?: () => Promise<void> } = {
+    outcome: { state: "pending" },
+    changes: {},
+  };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -14,7 +17,10 @@ export function gateFixture() {
         return new Response(null, { status: 403 });
       const body = (await req.json()) as Post;
       const path = new URL(req.url).pathname;
-      if (path === "/subscription-renewal/status") return Response.json(state.outcome);
+      if (path === "/subscription-renewal/status") {
+        await state.maybeBeforeStatus?.();
+        return Response.json(state.outcome);
+      }
       if (path !== "/subscription-renewal/challenge") return new Response(null, { status: 404 });
       requests.push(body);
       const offer = {

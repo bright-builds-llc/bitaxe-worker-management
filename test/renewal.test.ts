@@ -32,8 +32,7 @@ afterEach(() => {
 function restart() {
   const at = t.store.now();
   t.close();
-  t = testServer(database());
-  t.advance(at - t.store.now());
+  t = testServer(database(), { startAt: at, enforce: true });
   gate.attach(t);
 }
 

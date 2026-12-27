@@ -25,7 +25,9 @@ bun run verify
 node scripts/browser-check.mjs
 ```
 
-The isolated Chrome check runs the built dashboard against a real service and disposable database. It supplies a simulated Gate handoff, a virtual passkey and two signed USB fixtures. It exercises signup, email verification, passkey enrollment and login, pairing, CSV isolation, mobile width, lapse, a second-tab renewal handoff, receipt replay and revocation. The local Gate responder only tests the handoff and callback. It never mines or proves work. The displayed history is synthetic. Screenshots are in `.codex/checks/`. The separate Bun suite uses the actual WebSocket route, the firmware team's signed test vectors, and a fake clock for retention and incident transitions.
+The isolated Chrome check runs the built dashboard against a real service and disposable database. It uses a virtual passkey, three signed USB fixtures and synthetic history. It checks signup, email verification, pairing during the trial and grace period, CSV isolation and mobile width. After lapse it signs back in with the original passkey, exports retained history and revokes one miner. It then closes the renewal tab, restarts the service with the intent pending and checks that replaying a callback grants one extension. The simulated Gate never mines or proves work. Screenshots are in `.codex/checks/`.
+
+The Bun suite exercises the WebSocket route with paired relays and uses the firmware team's signed test vectors. A controlled clock and disposable SQLite database exercise retention, incident and subscription boundaries, notice delivery after outages, and overlapping status checks and callbacks.
 
 ## Run the service
 

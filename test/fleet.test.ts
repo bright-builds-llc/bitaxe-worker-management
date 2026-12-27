@@ -212,62 +212,122 @@ test("lapse pauses storage and incidents, preserves export, and allows revocatio
   expect([blocked.status, blockedSubmission.status, revoked.status]).toEqual([403, 403, 200]);
 });
 
-test("two authenticated relays stay connected through lapse and resume after one renewal", async () => {
+test("lapsed exports honor both retention windows and cannot recover expired history on renewal", async () => {
   // Arrange
   const gate = gateFixture();
   gate.attach(t);
-  const owner = t.owner("relay@example.invalid");
-  const miners = [await pair(owner.cookie, "Gamma"), await pair(owner.cookie, "Ultra")];
-  t.advance(37 * day);
-  const sockets: WebSocket[] = [];
   try {
-    for (const miner of miners) {
-      const ws = new WebSocket(`${t.server.url.href.replace(/^http/, "ws")}api/relay`);
-      sockets.push(ws);
-      ws.binaryType = "arraybuffer";
-      const state = await new Promise<Kind>((resolve, reject) => {
-        ws.onerror = () => reject(new Error("relay error"));
-        ws.onmessage = (event) => {
-          const frame = decode(new Uint8Array(event.data));
-          if (frame.type === Kind.Challenge && frame.nonce) {
-            ws.send(
-              encode({
-                type: Kind.Auth,
-                publicKey: miner.publicKey,
-                signature: miner.signature("bitaxe-relay-v1", frame.nonce),
-              }),
-            );
-          } else resolve(frame.type);
-        };
-      });
-      expect(state).toBe(Kind.Ready);
-      ws.send(encode({ type: Kind.Telemetry, ...sample }));
-    }
-    await Bun.sleep(30);
+    const owner = t.owner("retention@example.invalid");
+    const miner = await pair(owner.cookie, "Prior");
+    const exported = async (period: string) => {
+      const response = await t.api(`export?period=${period}`, null, owner.cookie);
+      expect(response.status).toBe(200);
+      return (await response.text()).includes("Prior,");
+    };
+    t.advance(37 * day - minute);
+    recordSample(t.store, miner.id, sample);
+
+    // Act and assert at each retention boundary during lapse.
+    t.advance(minute);
+    expect(await exported("24h")).toBe(true);
+    t.advance(day);
+    t.store.prune();
+    expect(await exported("24h")).toBe(false);
+    expect(await exported("30d")).toBe(true);
+    t.advance(29 * day);
+    t.store.prune();
+    expect(await exported("30d")).toBe(false);
     expect(t.store.db.query("SELECT * FROM samples").all()).toHaveLength(0);
-    // Act
+
+    // Renew with the same pairing and require fresh telemetry for history.
     const accepted = await issue(t, owner.cookie);
-    t.advance(2 * minute);
     expect((await callback(t, accepted)).ok).toBe(true);
-    t.advance(10 * minute);
-    checkOffline(t.store);
-    const before = fleet(t.store, owner.id, false);
-    for (const ws of sockets) ws.send(encode({ type: Kind.Telemetry, ...sample, sequence: 2 }));
-    const read = () => fleet(t.store, owner.id, false);
-    for (let i = 0; i < 50 && read().devices.some((d) => !d.seen); i++) await Bun.sleep(10);
-    // Assert
-    expect(before.devices.map((d) => d.state)).toEqual(["Waiting", "Waiting"]);
-    expect(before.alerts).toHaveLength(1);
-    expect(before.alerts[0].message).toContain("renewal");
-    expect(read().subscription.expiresAt).toBe(accepted.acceptedAtUnixSeconds * 1000 + 30 * day);
-    expect(read().devices.every((d) => d.state === "Online" && d.sample?.sequence === 2)).toBe(true);
-    expect(read().devices.every((d) => d.points.length === 1)).toBe(true);
-    expect(read().alerts).toHaveLength(1);
+    expect(await exported("30d")).toBe(false);
+    recordSample(t.store, miner.id, sample);
+    expect(await exported("30d")).toBe(true);
   } finally {
-    for (const ws of sockets) ws.close();
     gate.close();
   }
 });
+
+test.each(["grace", "lapse"])(
+  "two relays connected in %s survive lapse and resume after one renewal",
+  async (phase) => {
+    // Arrange
+    const gate = gateFixture();
+    gate.attach(t);
+    const owner = t.owner("relay@example.invalid");
+    const miners = [await pair(owner.cookie, "Gamma"), await pair(owner.cookie, "Ultra")];
+    const inGrace = phase === "grace";
+    t.advance(37 * day - (inGrace ? minute : 0));
+    const read = () => fleet(t.store, owner.id, false);
+    const sockets: WebSocket[] = [];
+    try {
+      for (const miner of miners) {
+        const ws = new WebSocket(`${t.server.url.href.replace(/^http/, "ws")}api/relay`);
+        sockets.push(ws);
+        ws.binaryType = "arraybuffer";
+        const state = await new Promise<Kind>((resolve, reject) => {
+          ws.onerror = () => reject(new Error("relay error"));
+          ws.onmessage = (event) => {
+            const frame = decode(new Uint8Array(event.data));
+            if (frame.type === Kind.Challenge && frame.nonce) {
+              ws.send(
+                encode({
+                  type: Kind.Auth,
+                  publicKey: miner.publicKey,
+                  signature: miner.signature("bitaxe-relay-v1", frame.nonce),
+                }),
+              );
+            } else resolve(frame.type);
+          };
+        });
+        expect(state).toBe(Kind.Ready);
+      }
+      function send(sequence: number, temperatureMilliC = sample.temperatureMilliC) {
+        for (const ws of sockets)
+          ws.send(encode({ type: Kind.Telemetry, ...sample, sequence, temperatureMilliC }));
+      }
+      async function waitForReading(sequence: number) {
+        for (let i = 0; i < 50 && read().devices.some((d) => d.sample?.sequence !== sequence); i++)
+          await Bun.sleep(10);
+        expect(read().devices.map((d) => d.sample?.sequence)).toEqual([sequence, sequence]);
+      }
+      if (inGrace) {
+        send(1);
+        await waitForReading(1);
+        t.advance(minute);
+      }
+      const pausedSequence = inGrace ? 2 : 1;
+      const existing = t.store.db.query("SELECT * FROM samples").all();
+      send(pausedSequence, 80000);
+      await Bun.sleep(30);
+      expect(read().devices.map((d) => d.state)).toEqual(["Paused", "Paused"]);
+      expect(read().alerts).toHaveLength(0);
+      expect(t.store.db.query("SELECT * FROM samples").all()).toEqual(existing);
+      // Act
+      const accepted = await issue(t, owner.cookie);
+      t.advance(2 * minute);
+      expect((await callback(t, accepted)).ok).toBe(true);
+      t.advance(10 * minute);
+      checkOffline(t.store);
+      const before = fleet(t.store, owner.id, false);
+      send(pausedSequence + 1);
+      await waitForReading(pausedSequence + 1);
+      // Assert
+      expect(before.devices.map((d) => d.state)).toEqual(["Waiting", "Waiting"]);
+      expect(before.alerts).toHaveLength(1);
+      expect(before.alerts[0].message).toContain("renewal");
+      expect(read().subscription.expiresAt).toBe(accepted.acceptedAtUnixSeconds * 1000 + 30 * day);
+      expect(read().devices.map((d) => d.state)).toEqual(["Online", "Online"]);
+      expect(read().devices.map((d) => d.points.length)).toEqual(inGrace ? [2, 2] : [1, 1]);
+      expect(read().alerts).toHaveLength(1);
+    } finally {
+      for (const ws of sockets) ws.close();
+      gate.close();
+    }
+  },
+);
 
 test("monitoring keeps the peer fresh across an isolated relay outage without crediting telemetry", async () => {
   // Arrange

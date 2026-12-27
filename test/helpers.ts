@@ -20,9 +20,20 @@ export function signature() {
       ),
   };
 }
-export function testServer(dbPath = ":memory:") {
-  let now = Date.now();
-  const svc = start({ dbPath, origin, grantSecret: secret, now: () => now }, "127.0.0.1", 0);
+export function testServer(dbPath = ":memory:", options = { startAt: Date.now(), enforce: false }) {
+  // Install the test clock before migration, pruning and startup notice delivery.
+  let now = options.startAt;
+  const svc = start(
+    {
+      dbPath,
+      origin,
+      grantSecret: secret,
+      now: () => now,
+      maybeEnforceSubscriptions: options.enforce,
+    },
+    "127.0.0.1",
+    0,
+  );
   const api = (method: string, body: unknown, cookie = "", maybeAuth?: string) =>
     fetch(new URL(`/api/${method}`, svc.server.url), {
       headers: {

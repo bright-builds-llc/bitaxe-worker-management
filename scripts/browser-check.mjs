@@ -1,6 +1,7 @@
 // Isolated, synthetic data only. Both the callback and the USB transport require real signatures.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createServer } from "node:net";
 import { createServer as httpServer } from "node:http";
 import { generateKeyPairSync, sign, randomBytes, createHash } from "node:crypto";
@@ -58,24 +59,24 @@ const gate = httpServer(async (req, res) => {
   );
 });
 await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
-const server = spawn("bun", ["src/main.ts"], {
-  env: {
-    ...process.env,
-    BWG_GRANT_SECRET: secret,
-    BWG_RENEWAL_ORIGIN: `http://127.0.0.1:${gate.address().port}`,
-    BWG_RENEWAL_AUDIENCE: origin,
-    BWG_ENFORCE_SUBSCRIPTIONS: "1",
-    PUBLIC_ORIGIN: origin,
-    PORT: String(port),
-    BIND_ADDRESS: "127.0.0.1",
-    DB_PATH: dbPath,
-    MAIL_MODE: "local",
-    MAIL_ENDPOINT: "",
-  },
-  stdio: ["ignore", "ignore", "inherit"],
-});
-let browser, db;
-try {
+let server;
+async function launchServer() {
+  server = spawn("bun", ["src/main.ts"], {
+    env: {
+      ...process.env,
+      BWG_GRANT_SECRET: secret,
+      BWG_RENEWAL_ORIGIN: `http://127.0.0.1:${gate.address().port}`,
+      BWG_RENEWAL_AUDIENCE: origin,
+      BWG_ENFORCE_SUBSCRIPTIONS: "1",
+      PUBLIC_ORIGIN: origin,
+      PORT: String(port),
+      BIND_ADDRESS: "127.0.0.1",
+      DB_PATH: dbPath,
+      MAIL_MODE: "local",
+      MAIL_ENDPOINT: "",
+    },
+    stdio: ["ignore", "ignore", "inherit"],
+  });
   const ready = await Promise.race([
     new Promise((resolve) => {
       let tries = 0;
@@ -96,6 +97,18 @@ try {
     new Promise((resolve) => server.once("exit", () => resolve(false))),
   ]);
   assert(ready);
+}
+
+async function stopServer() {
+  if (!server || server.exitCode !== null || server.signalCode !== null) return;
+  const exit = once(server, "exit");
+  server.kill();
+  await exit;
+}
+
+let browser, db;
+try {
+  await launchServer();
   db = new DatabaseSync(dbPath);
   browser = await chromium.launch({ channel: "chrome", headless: true });
   const ctx = await browser.newContext({
@@ -145,7 +158,7 @@ try {
       body: "export const signSignup = window.testClaim;",
     }),
   );
-  const keys = ["Gamma 601", "Ultra 205"].map(() => generateKeyPairSync("ed25519"));
+  const keys = ["Gamma 601", "Ultra 205", "Retiring"].map(() => generateKeyPairSync("ed25519"));
   let paired = 0;
   await page.exposeFunction("testPair", (request) => {
     const [command, host, nonce] = request.trim().split(" ");
@@ -200,13 +213,15 @@ try {
   await page.getByText("30-day trial").waitFor();
   const trial = db.prepare("SELECT expires FROM subscriptions").get().expires;
   assert(Math.abs(trial - Date.now() - 30 * 86400000) < 60000);
-  for (const name of ["Workshop", "Studio"]) {
+  async function pair(name) {
     await page.getByRole("button", { name: "+ Pair miner" }).click();
     await page.getByLabel("Miner name").fill(name);
     await page.getByText("Confirm passkey").click();
     await page.getByText("Select USB miner").click();
     await page.getByText(name, { exact: true }).first().waitFor({ state: "attached" });
   }
+  await pair("Workshop");
+  await pair("Studio");
   await page.getByLabel("Keep hourly history").check();
   await page.waitForFunction(() => document.querySelector('option[value="30d"]') !== null);
   const devices = db.prepare("SELECT id,owner FROM devices ORDER BY paired").all();
@@ -284,7 +299,32 @@ try {
   await page.screenshot({ path: ".codex/checks/mobile.png" });
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   // Only the disposable trial changes. Keep passkey verification and account routing real.
-  db.prepare("UPDATE subscriptions SET expires=?").run(Date.now() - 8 * 86400000);
+  db.prepare("UPDATE subscriptions SET expires=?").run(Date.now() - 86400000);
+  await page.reload();
+  await page.getByText("Grace period", { exact: true }).waitFor();
+  await pair("Retiring");
+  await page.getByText("Sign out").click();
+  await page.getByText("Sign in with a passkey").waitFor();
+  const expired = Date.now() - 8 * 86400000;
+  db.prepare("UPDATE subscriptions SET expires=?").run(expired);
+  await page.getByText("Sign in with a passkey").click();
+  await page.getByText("Monitoring paused", { exact: true }).waitFor();
+  assert.equal(db.prepare("SELECT expires FROM subscriptions").get().expires, expired);
+  assert.equal(await page.locator("tbody tr").getByText("Paused", { exact: true }).count(), 3);
+  const [retained] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByText("Export CSV", { exact: false }).click(),
+  ]);
+  const history = await (await import("node:fs/promises")).readFile(await retained.path(), "utf8");
+  assert(history.includes("Workshop,") && history.includes("Studio,"));
+  page.once("dialog", (dialog) => dialog.accept());
+  await page
+    .locator("tbody tr")
+    .filter({ hasText: "Retiring" })
+    .getByRole("button", { name: "Revoke" })
+    .click();
+  await page.waitForFunction(() => document.querySelectorAll("tbody tr").length === 2);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM devices WHERE revoked IS NOT NULL").get().n, 1);
   await page.reload();
   await page.getByText("Monitoring paused", { exact: true }).waitFor();
   assert(await page.getByRole("button", { name: "+ Pair miner" }).isDisabled());
@@ -300,7 +340,7 @@ try {
     page.getByRole("link", { name: "Review terms in Gate", exact: false }).click(),
   ]);
   await work.waitForLoadState();
-  assert.equal(work.url(), origin + "/reference/subscription-renewal.html");
+  assert.equal(work.url(), `${origin}/reference/subscription-renewal.html`);
   const intent = await work.evaluate(async (claimantKey) => {
     const response = await fetch("/api/renewals", {
       method: "POST",
@@ -338,6 +378,16 @@ try {
   await progress.waitFor();
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM renewal_receipts").get().n, 0);
   await work.close();
+  // Lose the work tab and restart the process while the original intent is pending.
+  await stopServer();
+  await launchServer();
+  await page.reload();
+  await page.getByText("Monitoring paused", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Check renewal" }).waitFor();
+  assert.equal(
+    db.prepare("SELECT ref FROM renewal_intents WHERE state='issued'").get().ref,
+    intent.action_reference,
+  );
   const result = {
     actionReference: intent.action_reference,
     claimantKeyThumbprint: thumb,
@@ -377,12 +427,12 @@ try {
   await page.waitForFunction(() => document.querySelectorAll("tbody tr").length === 1);
   assert.deepEqual(issues, []);
   console.log(
-    "Browser verified email, passkey registration and login, two signed pairings, scoped CSV, mobile width, lapse, passkey renewal handoff, Gate tab progress and expiry, synthetic receipt replay and revocation.",
+    "Browser verified email, passkey registration and login, three signed pairings, scoped CSV, mobile width, grace, passkey sign-in after lapse, retained export, revocation during lapse, Gate tab progress and expiry, process restart, synthetic receipt replay and recovery.",
   );
 } finally {
   await browser?.close();
   db?.close();
-  server.kill();
+  await stopServer();
   gate.close();
   rmSync(temp, { recursive: true });
 }

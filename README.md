@@ -29,6 +29,8 @@ The isolated Chrome check runs the built dashboard against a real service and di
 
 The Bun suite exercises the WebSocket route with paired relays and uses the firmware team's signed test vectors. A controlled clock and disposable SQLite database exercise retention, incident and subscription boundaries, notice delivery after outages, and overlapping status checks and callbacks.
 
+For the private M4 drill, see [Management recovery](RECOVERY.md) for encrypted SQLite checkpoints, reconciliation and the optional Chrome rollback check.
+
 ## Run the service
 
 For development, export a fresh secret and share it privately with the reference Relying Service. Start the web service, then run the Gate with the handoff described below.

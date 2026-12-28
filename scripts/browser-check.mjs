@@ -1,12 +1,12 @@
 // Isolated, synthetic data only. Both the callback and the USB transport require real signatures.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { createServer as httpServer } from "node:http";
 import { generateKeyPairSync, sign, randomBytes, createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -59,11 +59,41 @@ const gate = httpServer(async (req, res) => {
   );
 });
 await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
+const rollback = process.argv.includes("--rollback");
+const predecessor = "6c1ddf1ac43b41ebd0671557c47a5c784b127378";
+const earlier = join(temp, "predecessor");
+function prepareRollback() {
+  execFileSync("git", [
+    "diff",
+    "--exit-code",
+    "--quiet",
+    predecessor,
+    "--",
+    "src/schema.sql",
+    "bun.lock",
+    "package.json",
+  ]);
+  mkdirSync(earlier);
+  const archive = execFileSync("git", [
+    "archive",
+    predecessor,
+    "src",
+    "web",
+    "package.json",
+    "vite.config.ts",
+    "tsconfig.json",
+  ]);
+  execFileSync("tar", ["-xf", "-", "-C", earlier], { input: archive });
+  symlinkSync(join(process.cwd(), "node_modules"), join(earlier, "node_modules"), "dir");
+  execFileSync("bun", ["run", "build"], { cwd: earlier });
+}
 let server;
-async function launchServer() {
+async function launchServer(starts = true, cwd = process.cwd()) {
   server = spawn("bun", ["src/main.ts"], {
+    cwd,
     env: {
       ...process.env,
+      BWG_RENEWAL_STARTS: starts ? "1" : "0",
       BWG_GRANT_SECRET: secret,
       BWG_RENEWAL_ORIGIN: `http://127.0.0.1:${gate.address().port}`,
       BWG_RENEWAL_AUDIENCE: origin,
@@ -108,6 +138,7 @@ async function stopServer() {
 
 let browser, db;
 try {
+  if (rollback) prepareRollback();
   await launchServer();
   db = new DatabaseSync(dbPath);
   browser = await chromium.launch({ channel: "chrome", headless: true });
@@ -380,7 +411,28 @@ try {
   await work.close();
   // Lose the work tab and restart the process while the original intent is pending.
   await stopServer();
-  await launchServer();
+  await launchServer(!rollback);
+  if (rollback) {
+    const verifyStopped = async () => {
+      const status = await page.evaluate(
+        async (claimantKey) =>
+          (
+            await fetch("/api/renewals", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ claimantKey }),
+            })
+          ).status,
+        publicKey,
+      );
+      assert.equal(status, 503);
+      assert.equal(db.prepare("SELECT expires FROM subscriptions").get().expires, expired);
+    };
+    await verifyStopped();
+    await stopServer();
+    await launchServer(false, earlier);
+    await verifyStopped();
+  }
   await page.reload();
   await page.getByText("Monitoring paused", { exact: true }).waitFor();
   await page.getByRole("button", { name: "Check renewal" }).waitFor();
@@ -414,6 +466,15 @@ try {
   await page.getByText("verified expected hashes", { exact: false }).waitFor();
   assert(await page.getByRole("button", { name: "+ Pair miner" }).isEnabled());
   assert.equal(await page.locator("tbody tr").count(), 2);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM service_notices WHERE kind='receipt'").get().n, 1);
+  assert.equal(
+    db
+      .prepare("SELECT COUNT(*) AS n FROM outbox JOIN service_notices USING(id) WHERE kind='receipt'")
+      .get().n,
+    1,
+  );
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM devices WHERE revoked IS NOT NULL").get().n, 1);
+  if (rollback) assert.equal(await page.getByRole("button", { name: "Renew account" }).count(), 0);
   assert.equal(
     db.prepare("SELECT expires FROM subscriptions").get().expires,
     result.acceptedAtUnixSeconds * 1000 + 30 * 86400000,
@@ -426,6 +487,7 @@ try {
   await page.getByText("Revoke", { exact: true }).first().click();
   await page.waitForFunction(() => document.querySelectorAll("tbody tr").length === 1);
   assert.deepEqual(issues, []);
+  if (rollback) console.log("Recovered one pending action on compatible receiver", predecessor);
   console.log(
     "Browser verified email, passkey registration and login, three signed pairings, scoped CSV, mobile width, grace, passkey sign-in after lapse, retained export, revocation during lapse, Gate tab progress and expiry, process restart, synthetic receipt replay and recovery.",
   );

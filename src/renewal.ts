@@ -104,6 +104,8 @@ export async function beginRenewal(store: Store, owner: string, body: Json) {
     ],
   );
   requireValue(changes, "Check your pending renewal first", 409);
+  // Reserve the sole trial attempt before awaiting Gate, even if its response is lost.
+  if (store.settings.maybeTrial) store.settings.maybeStopRenewals = true;
   const descriptor = await privatePost(store, "challenge", {
     actionReference,
     claimantKey,

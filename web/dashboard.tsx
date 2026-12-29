@@ -203,19 +203,27 @@ export function Dashboard(props: { profile: Profile; logout: () => void }) {
           <button type="button" onClick={props.logout}>
             Sign out
           </button>
-          <button
-            type="button"
-            class="primary"
-            disabled={!data() || data()?.subscription.paused}
-            onClick={() => setPairing(true)}
-          >
-            + Pair miner
-          </button>
+          <Show when={!props.profile.workOnly}>
+            <button
+              type="button"
+              class="primary"
+              disabled={!data() || data()?.subscription.paused}
+              onClick={() => setPairing(true)}
+            >
+              + Pair miner
+            </button>
+          </Show>
         </div>
       </div>
       <p class="identity">{props.profile.email}</p>
+      <Show when={props.profile.workOnly}>
+        <p class="warn">
+          Work-only regtest trial. Add a disposable backup in Account settings and sign in with it before
+          renewal. Miner pairing is disabled.
+        </p>
+      </Show>
       <Show when={settings()}>
-        <Security email={props.profile.email} />
+        <Security email={props.profile.email} workOnly={props.profile.workOnly} />
       </Show>
       <Show when={disconnected()}>
         <p class="warn">
@@ -238,7 +246,10 @@ export function Dashboard(props: { profile: Profile; logout: () => void }) {
           }}
         />
       </Show>
-      <Show when={data()} fallback={<p>Loading fleet…</p>}>
+      <Show
+        when={props.profile.workOnly ? undefined : data()}
+        fallback={props.profile.workOnly ? null : <p>Loading fleet…</p>}
+      >
         {(value) => (
           <>
             <Show when={!value().subscription.paused}>

@@ -31,6 +31,8 @@ The Bun suite exercises the WebSocket route with paired relays and uses the firm
 
 For the private M4 drill, see [Management recovery](RECOVERY.md) for encrypted SQLite checkpoints, reconciliation and the optional Chrome rollback check.
 
+For isolated signup and renewal without pairing an installed miner, use the [disposable work-only regtest service](WORK-TRIAL.md).
+
 ## Run the service
 
 For development, export a fresh secret and share it privately with the reference Relying Service. Start the web service, then run the Gate with the handoff described below.

@@ -1,3 +1,4 @@
+import type { TrialPolicy } from "./trial-policy";
 import { Database } from "bun:sqlite";
 import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -35,6 +36,7 @@ export interface Settings {
   dbPath: string;
   grantSecret: string;
   maybeRecipient?: string;
+  maybeTrial?: TrialPolicy;
   maybeRenewalOrigin?: string;
   maybeRenewalAudience?: string;
   maybeStopRenewals?: boolean;

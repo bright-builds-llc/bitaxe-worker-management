@@ -35,6 +35,10 @@ export function maybePending(store: Store, owner: string) {
 export function subscription(store: Store, owner: string) {
   const current = term(store, owner);
   const maybeAttempt = maybePending(store, owner);
+  // Gate checks these terms again after issue. Keep that one descriptor usable
+  // while the separate start guard refuses any further reservations.
+  const activeTrial =
+    store.settings.maybeTrial?.phase() === "renewal" && maybeAttempt?.state === "issued";
   const receipts = store.db
     .query<Receipt, [string]>(
       `SELECT ref AS actionReference,target AS expectedHashes, accepted AS acceptedAt, previous AS previousExpiresAt, expires AS expiresAt
@@ -42,7 +46,7 @@ export function subscription(store: Store, owner: string) {
     )
     .all(owner);
   return {
-    enabled: !!store.settings.maybeRenewalOrigin && !store.settings.maybeStopRenewals,
+    enabled: !!store.settings.maybeRenewalOrigin && (!store.settings.maybeStopRenewals || activeTrial),
     canReconcile: !!store.settings.maybeRenewalOrigin,
     enforced: !!store.settings.maybeEnforceSubscriptions,
     ...policy,

@@ -26,10 +26,23 @@ type Grant = {
 };
 
 export function acceptGrant(store: Store, header: string, body: Record<string, unknown>) {
-  requireValue(equal(header, `Bearer ${store.settings.grantSecret}`), "Unauthorized", 401);
+  requireValue(
+    equal(header, `Bearer ${store.settings.maybeTrial?.signupSecret ?? store.settings.grantSecret}`),
+    "Unauthorized",
+    401,
+  );
   const ref = field(body.actionReference, reference);
   const key = field(body.claimantKeyThumbprint, keyPattern);
   const { db, now } = store;
+  const trial = store.settings.maybeTrial;
+  if (trial) {
+    const previous = db.query<{ ref: string }, []>("SELECT ref FROM grants LIMIT 1").get();
+    requireValue(
+      previous ? previous.ref === ref : trial.phase() === "signup",
+      "Signup starts are closed",
+      409,
+    );
+  }
   db.run("INSERT INTO grants(ref,thumbprint,expires) VALUES(?,?,?) ON CONFLICT(ref) DO NOTHING", [
     ref,
     key,

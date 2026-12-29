@@ -1,3 +1,4 @@
+import { authorizeTrialPost } from "./trial-policy";
 import { security, removePasskey, revokeOthers } from "./security";
 import { closeAccount, exportAccount } from "./account-data";
 import { acceptRenewal, subscription } from "./subscription";
@@ -69,6 +70,7 @@ function state(store: Store, session: Session) {
   const account = accountFor(store, session);
   return {
     state: account.credential && session.fresh_until > 0 ? "signed-in" : "enroll",
+    ...(store.settings.maybeTrial ? { workOnly: true } : {}),
     email: account.email,
     hourly: !!account.hourly,
   };
@@ -79,6 +81,7 @@ async function post(store: Store, req: Request, path: string, disconnect: (id: s
   if (!internal)
     requireValue(req.headers.get("origin") === store.settings.origin, "Unexpected origin", 403);
   const body = object(await req.json().catch(() => null));
+  authorizeTrialPost(store, path, body);
   if (path === "/api/internal/renewals") return json(acceptRenewal(store, req.headers, body));
   if (internal) return json(acceptGrant(store, req.headers.get("authorization") ?? "", body));
   const session = sessionFor(store, req);
@@ -225,6 +228,11 @@ export function start(
       const url = new URL(req.url);
       const path = url.pathname;
       try {
+        if (
+          settings.maybeTrial &&
+          (path === "/api/relay" || req.headers.has("upgrade") || path === "/api/export")
+        )
+          return json({ error: "Work-only trial" }, 403);
         if (req.method === "POST" || path === "/api/relay") {
           const source = listener.requestIP(req)?.address ?? "local";
           const key =

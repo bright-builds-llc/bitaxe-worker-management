@@ -2,7 +2,12 @@ import { startAuthentication, startRegistration } from "@simplewebauthn/browser"
 import type { fleet } from "../src/fleet";
 export type Fleet = ReturnType<typeof fleet>;
 export type Device = Fleet["devices"][number];
-export type Profile = { state: "anonymous" | "signed-in" | "enroll"; email: string; hourly: boolean };
+export type Profile = {
+  workOnly?: boolean;
+  state: "anonymous" | "signed-in" | "enroll";
+  email: string;
+  hourly: boolean;
+};
 
 export async function request<T>(route: string, maybeBody?: Record<string, unknown>): Promise<T> {
   const res = await fetch(

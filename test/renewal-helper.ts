@@ -5,7 +5,12 @@ import { policy } from "../src/terms";
 type Post = Record<string, unknown>;
 export function gateFixture() {
   const requests: Post[] = [];
-  const state: { outcome: Post; changes: Post; maybeBeforeStatus?: () => Promise<void> } = {
+  const state: {
+    maybeSecret?: string;
+    outcome: Post;
+    changes: Post;
+    maybeBeforeStatus?: () => Promise<void>;
+  } = {
     outcome: { state: "pending" },
     changes: {},
   };
@@ -13,7 +18,10 @@ export function gateFixture() {
     hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
-      if (req.method !== "POST" || req.headers.get("Authorization") !== `Bearer ${secret}`)
+      if (
+        req.method !== "POST" ||
+        req.headers.get("Authorization") !== `Bearer ${state.maybeSecret ?? secret}`
+      )
         return new Response(null, { status: 403 });
       const body = (await req.json()) as Post;
       const path = new URL(req.url).pathname;
@@ -55,7 +63,7 @@ export function gateFixture() {
     service.store.settings.maybeRenewalOrigin = server.url.origin;
     service.store.settings.maybeEnforceSubscriptions = true;
   }
-  return { requests, state, attach, close: () => server.stop(true) };
+  return { server, requests, state, attach, close: () => server.stop(true) };
 }
 
 export async function issue(service: ReturnType<typeof testServer>, cookie: string) {

@@ -6,7 +6,7 @@ import "./security.css";
 
 type Overview = ReturnType<typeof security>;
 
-export function Security(props: { email: string }) {
+export function Security(props: { email: string; workOnly?: boolean }) {
   const [overview, setOverview] = createSignal<Overview>();
   const [busy, setBusy] = createSignal(false);
   const [ready, setReady] = createSignal(false);
@@ -85,19 +85,21 @@ export function Security(props: { email: string }) {
                     }
                     fallback={<span class="ok">Current passkey</span>}
                   >
-                    <button
-                      type="button"
-                      disabled={busy()}
-                      aria-label={`Remove ${key.name}`}
-                      onClick={() => remove(key.id, key.name)}
-                    >
-                      Remove
-                    </button>
+                    <Show when={!props.workOnly}>
+                      <button
+                        type="button"
+                        disabled={busy()}
+                        aria-label={`Remove ${key.name}`}
+                        onClick={() => remove(key.id, key.name)}
+                      >
+                        Remove
+                      </button>
+                    </Show>
                   </Show>
                 </div>
               )}
             </For>
-            <Show when={data().keys.length < 8}>
+            <Show when={data().keys.length < (props.workOnly ? 2 : 8)}>
               <form
                 onSubmit={(event) => {
                   event.preventDefault();
@@ -148,20 +150,24 @@ export function Security(props: { email: string }) {
                 </div>
               )}
             </For>
-            <button
-              type="button"
-              disabled={busy() || data().sessions.length < 2}
-              onClick={() => perform(revokeOthers, "Other sessions ended.")}
-            >
-              End other sessions
-            </button>
+            <Show when={!props.workOnly}>
+              <button
+                type="button"
+                disabled={busy() || data().sessions.length < 2}
+                onClick={() => perform(revokeOthers, "Other sessions ended.")}
+              >
+                End other sessions
+              </button>
+            </Show>
           </>
         )}
       </Show>
       <p class="warn" role="alert">
         {problem()}
       </p>
-      <AccountData email={props.email} />
+      <Show when={!props.workOnly}>
+        <AccountData email={props.email} />
+      </Show>
     </section>
   );
 }

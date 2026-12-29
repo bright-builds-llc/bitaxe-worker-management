@@ -46,7 +46,7 @@ function registration(store: Store, session: Session, body: Body) {
   const keys = store.db
     .query<{ id: string }, [string]>("SELECT credential AS id FROM passkeys WHERE owner=?")
     .all(account.id);
-  requireValue(keys.length < 8, "Remove an unused passkey first", 409);
+  requireValue(keys.length < (store.settings.maybeTrial ? 2 : 8), "Remove an unused passkey first", 409);
   const name = add ? keyName(body.name) : "Original passkey";
   requireValue(
     !store.db.query("SELECT 1 FROM passkeys WHERE owner=? AND name=?").get(account.id, name),
@@ -57,8 +57,18 @@ function registration(store: Store, session: Session, body: Body) {
 }
 export async function beginPasskey(store: Store, session: Session, body: Body) {
   if (body.enroll !== true) {
+    // Never request a discoverable login on the pilot RP during a work-only trial.
+    const maybeAllowed = store.settings.maybeTrial
+      ? store.db.query<{ id: string }, []>("SELECT credential AS id FROM passkeys").all()
+      : undefined;
+    requireValue(
+      !maybeAllowed || (maybeAllowed.length > 0 && maybeAllowed.length <= 2),
+      "Enroll the disposable passkey first",
+      403,
+    );
     const nonce = store.challenge("login", session.digest);
     return generateAuthenticationOptions({
+      allowCredentials: maybeAllowed,
       rpID: store.host,
       challenge: Buffer.from(nonce, "base64url"),
       userVerification: "required",

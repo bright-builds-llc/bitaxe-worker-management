@@ -162,7 +162,7 @@ export function verifyRecipient(store: Store, session: Session, body: Record<str
       )
       .get(email);
     requireValue(account, "Account unavailable");
-    // An existing account always requires its original passkey. Email alone never authorizes a replacement.
+    // An existing account always requires a registered passkey. Email alone never authorizes a replacement.
     if (!account.credential)
       db.run("INSERT INTO sessions (digest,account,expires) VALUES(?,?,?)", [
         digest(token),

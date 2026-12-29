@@ -51,7 +51,13 @@ function capture(parent = "base") {
   return checkpoint(original, key, scope, parent);
 }
 
-const none: RecoveryEvidence["commitments"] = { renewals: [], consumedGrants: [], revokedDevices: [] };
+const none: RecoveryEvidence["commitments"] = {
+  renewals: [],
+  consumedGrants: [],
+  revokedDevices: [],
+  removedKeys: [],
+  closedAccounts: [],
+};
 function recover(base: ReturnType<typeof capture>, commitments = none) {
   const final = capture(base.digest);
   return restore(root, key, base.image, final.image, {
@@ -94,7 +100,12 @@ test("recover settled work, revocation and confirmed delivery after losing the o
   const inventory = fleet(t.store, owner.id, false);
   const cutoff = t.store.now();
   const final = capture(base.digest);
-  const commitments = { renewals: [accepted], consumedGrants: [signup.base], revokedDevices: [retired] };
+  const commitments = {
+    ...none,
+    renewals: [accepted],
+    consumedGrants: [signup.base],
+    revokedDevices: [retired],
+  };
   const evidence = { scope, finalDigest: final.digest, confirmed, commitments };
   for (const field of ["renewals", "consumedGrants", "revokedDevices"]) {
     expect(() =>
@@ -290,4 +301,78 @@ test("a missing subscription cannot silently restart an existing trial", () => {
 test("a changed source schema cannot be sealed as a compatible recovery point", () => {
   t.store.db.run("ALTER TABLE devices ADD COLUMN changed INTEGER");
   expect(() => capture()).toThrow("Incompatible management schema");
+});
+
+test("key retirement after the first checkpoint requires the external removal record", async () => {
+  // Arrange
+  const retired = randomId();
+  t.store.db.run(
+    "INSERT INTO passkeys(id,owner,credential,public_key,counter,name) VALUES(?,?,?,?,0,'Spare')",
+    [retired, owner.id, randomId(), randomId()],
+  );
+  const base = capture();
+  // Act
+  const removal = await t.api("security/remove", { id: retired }, owner.cookie);
+  // Assert
+  expect(removal.status).toBe(200);
+  expect(() => recover(base)).toThrow("Passkey ledger mismatch");
+  const path = recover(base, { ...none, removedKeys: [retired] });
+  t.close();
+  t = testServer(path);
+  expect(t.store.db.query("SELECT id FROM passkeys").all()).toEqual([{ id: owner.keyId }]);
+  expect(t.store.db.query("SELECT id FROM removed_keys").all()).toEqual([{ id: retired }]);
+  expect((await t.api("history", { enabled: true }, owner.cookie)).status).toBe(401);
+});
+
+test("closure across checkpoints must be acknowledged and stays final after startup", async () => {
+  // Arrange
+  const device = enroll("Office");
+  const base = capture();
+  const expected = { ...none, removedKeys: [owner.keyId], revokedDevices: [device] };
+  // Act
+  const closed = await t.api("account/close", { email: account, confirmation: "DELETE" }, owner.cookie);
+  // Assert
+  expect(closed.status).toBe(200);
+  expect(() => recover(base, expected)).toThrow("Closure ledger mismatch");
+  const path = recover(base, { ...expected, closedAccounts: [owner.id] });
+  const startAt = t.store.now() + 23 * day;
+  t.close();
+  t = testServer(path, { startAt, enforce: true });
+  expect(t.store.db.query("SELECT * FROM service_notices").all()).toHaveLength(0);
+  expect(t.store.db.query("SELECT * FROM passkeys").all()).toHaveLength(0);
+  expect(t.store.db.query("SELECT * FROM closed_accounts").all()).toHaveLength(1);
+  expect(() => recordSample(t.store, device, sample)).toThrow();
+  expect((await t.api("account/export", {}, owner.cookie)).status).toBe(401);
+});
+
+test("an account without its last active key cannot be restored into service", () => {
+  const base = capture();
+  t.store.db.run("DELETE FROM passkeys");
+  expect(() => recover(base, { ...none, removedKeys: [owner.keyId] })).toThrow("Missing active passkey");
+});
+
+test("a passkey counter regression prevents restore", () => {
+  t.store.db.run("UPDATE passkeys SET counter=9");
+  const base = capture();
+  t.store.db.run("UPDATE passkeys SET counter=8");
+  expect(() => recover(base)).toThrow("regressed passkey");
+});
+
+test("restoring a retired credential under a different handle cannot bypass revocation", () => {
+  // Arrange
+  const base = capture();
+  const previous = t.store.db
+    .query<{ credential: string; public_key: string }, []>("SELECT credential,public_key FROM passkeys")
+    .get();
+  if (!previous) throw new Error("Missing test passkey");
+  // Act
+  t.store.db.run("DELETE FROM passkeys");
+  t.store.db.run(
+    "INSERT INTO passkeys(id,owner,credential,public_key,counter,name) VALUES(?,?,?,?,0,'Replacement')",
+    [randomId(), owner.id, previous.credential, previous.public_key],
+  );
+  // Assert
+  expect(() => recover(base, { ...none, removedKeys: [owner.keyId] })).toThrow(
+    "Revived or regressed passkey",
+  );
 });

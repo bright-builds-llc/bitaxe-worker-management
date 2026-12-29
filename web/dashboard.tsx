@@ -1,3 +1,4 @@
+import { Security } from "./security";
 import { Subscription } from "./subscription";
 import { createSignal, createMemo, For, Show, onMount, onCleanup } from "solid-js";
 import { type Device, type Fleet, type Profile, passkey, pairUsb, request } from "./api";
@@ -139,6 +140,7 @@ export function Dashboard(props: { profile: Profile; logout: () => void }) {
   const [period, setPeriod] = createSignal("24h");
   const [hourly, setHourly] = createSignal(props.profile.hourly);
   const [selected, setSelected] = createSignal("");
+  const [settings, setSettings] = createSignal(false);
   const [pairing, setPairing] = createSignal(false);
   const [problem, setProblem] = createSignal("");
   const [disconnected, setDisconnected] = createSignal(false);
@@ -195,6 +197,9 @@ export function Dashboard(props: { profile: Profile; logout: () => void }) {
           <h1>Your fleet</h1>
         </div>
         <div class="actions">
+          <button type="button" aria-expanded={settings()} onClick={() => setSettings(!settings())}>
+            Account settings
+          </button>
           <button type="button" onClick={props.logout}>
             Sign out
           </button>
@@ -209,6 +214,9 @@ export function Dashboard(props: { profile: Profile; logout: () => void }) {
         </div>
       </div>
       <p class="identity">{props.profile.email}</p>
+      <Show when={settings()}>
+        <Security email={props.profile.email} />
+      </Show>
       <Show when={disconnected()}>
         <p class="warn">
           Connection interrupted. Readings may be stale.{" "}

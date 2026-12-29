@@ -18,41 +18,55 @@ import {
   object,
   field,
 } from "./store";
+import { keyName } from "./security";
 
-type Account = {
-  id: string;
-  email: string;
-  credential: string | null;
-  public_key: string | null;
-  counter: number;
-  hourly: number;
-};
+type Account = { id: string; email: string; credential: string | null; hourly: number };
+type Credential = { id: string; owner: string; credential: string; public_key: string; counter: number };
+type Body = Record<string, unknown>;
+
 export function accountFor(store: Store, session: Session) {
   const maybeAccount = store.db
-    .query<Account, [string]>("SELECT * FROM accounts WHERE id=?")
+    .query<Account, [string]>(
+      "SELECT * FROM accounts WHERE id=? AND id NOT IN (SELECT owner FROM closed_accounts)",
+    )
     .get(session.account ?? "");
   requireValue(maybeAccount, "Sign in first", 401);
   return maybeAccount;
 }
-
 export function authenticated(store: Store, session: Session, fresh = false) {
   const account = accountFor(store, session);
   requireValue(account.credential && session.fresh_until > 0, "Passkey required", 401);
   if (fresh) requireValue(session.fresh_until > store.now(), "Confirm with your passkey", 403);
   return account;
 }
-export async function beginPasskey(store: Store, session: Session, enroll: boolean) {
-  if (!enroll) {
-    const nonce = store.challenge("login", "");
+function registration(store: Store, session: Session, body: Body) {
+  const add = body.add === true;
+  const account = add ? authenticated(store, session, true) : accountFor(store, session);
+  if (!add) requireValue(!account.credential && !session.fresh_until, "Passkey already enrolled", 409);
+  const keys = store.db
+    .query<{ id: string }, [string]>("SELECT credential AS id FROM passkeys WHERE owner=?")
+    .all(account.id);
+  requireValue(keys.length < 8, "Remove an unused passkey first", 409);
+  const name = add ? keyName(body.name) : "Original passkey";
+  requireValue(
+    !store.db.query("SELECT 1 FROM passkeys WHERE owner=? AND name=?").get(account.id, name),
+    "Use a different passkey name",
+    409,
+  );
+  return { account, keys, name };
+}
+export async function beginPasskey(store: Store, session: Session, body: Body) {
+  if (body.enroll !== true) {
+    const nonce = store.challenge("login", session.digest);
     return generateAuthenticationOptions({
       rpID: store.host,
       challenge: Buffer.from(nonce, "base64url"),
       userVerification: "required",
     });
   }
-  const account = accountFor(store, session);
-  requireValue(!account.credential, "Passkey already enrolled", 409);
-  const nonce = store.challenge("enroll", session.digest);
+  const add = body.add === true;
+  const { account, keys } = registration(store, session, body);
+  const nonce = store.challenge(add ? "backup" : "enroll", session.digest);
   return generateRegistrationOptions({
     rpName: "Bitaxe Fleet",
     rpID: store.host,
@@ -60,16 +74,25 @@ export async function beginPasskey(store: Store, session: Session, enroll: boole
     userID: Buffer.from(account.id, "base64url"),
     challenge: Buffer.from(nonce, "base64url"),
     attestationType: "none",
+    excludeCredentials: keys,
     authenticatorSelection: { residentKey: "required", userVerification: "required" },
   });
 }
 
-async function register(store: Store, session: Session, body: Record<string, unknown>) {
-  const account = accountFor(store, session);
-  const nonce = store.consume(body.challenge, "enroll", session.digest);
-  const response = object(body.response) as unknown as RegistrationResponseJSON;
+function checkLive(store: Store, session: Session) {
+  if (!session.account) return;
+  const live = store.db
+    .query("SELECT 1 FROM sessions WHERE digest=? AND account=? AND expires>?")
+    .get(session.digest, session.account, store.now());
+  requireValue(live, "Session expired", 401);
+}
+
+async function register(store: Store, session: Session, body: Body) {
+  const add = body.add === true;
+  registration(store, session, body);
+  const nonce = store.consume(body.challenge, add ? "backup" : "enroll", session.digest);
   const verified = await verifyRegistrationResponse({
-    response,
+    response: object(body.response) as unknown as RegistrationResponseJSON,
     expectedChallenge: nonce,
     expectedOrigin: store.settings.origin,
     expectedRPID: store.host,
@@ -79,25 +102,56 @@ async function register(store: Store, session: Session, body: Record<string, unk
   const key = verified.registrationInfo.credential;
   return store.db
     .transaction(() => {
+      checkLive(store, session);
+      const { account, name } = registration(store, session, body);
+      const id = randomId();
       const { changes } = store.db.run(
-        "UPDATE accounts SET credential=?,public_key=?,counter=? WHERE id=? AND credential IS NULL",
-        [key.id, Buffer.from(key.publicKey).toString("base64url"), key.counter, account.id],
+        "INSERT OR IGNORE INTO passkeys(id,owner,credential,public_key,counter,name,created) VALUES(?,?,?,?,?,?,?)",
+        [
+          id,
+          account.id,
+          key.id,
+          Buffer.from(key.publicKey).toString("base64url"),
+          key.counter,
+          name,
+          store.now(),
+        ],
       );
-      requireValue(changes === 1, "Passkey already enrolled", 409);
+      requireValue(changes === 1, "Choose another passkey and a unique name", 409);
+      if (add) return;
+      store.db.run("UPDATE accounts SET credential=id WHERE id=?", [account.id]);
       grantTrial(store, account.id);
       store.db.run("DELETE FROM sessions WHERE account=?", [account.id]);
-      return account.id;
+      return issue(store, session, account.id, id);
     })
     .immediate();
 }
 
-async function login(store: Store, session: Session, body: Record<string, unknown>) {
-  const challenge = store.consume(body.challenge, "login", "");
+function issue(store: Store, session: Session, owner: string, id: string) {
+  const token = randomId();
+  store.db.run("DELETE FROM sessions WHERE digest=?", [session.digest]);
+  store.db.run("INSERT INTO sessions(digest,account,expires,fresh_until) VALUES(?,?,?,?)", [
+    digest(token),
+    owner,
+    store.now() + 12 * hour,
+    store.now() + 5 * minute,
+  ]);
+  store.db.run("INSERT INTO session_keys(digest,passkey) VALUES(?,?)", [digest(token), id]);
+  return token;
+}
+
+export async function finishPasskey(store: Store, session: Session, body: Body) {
+  if (body.enroll === true) return register(store, session, body);
+  const challenge = store.consume(body.challenge, "login", session.digest);
   const response = object(body.response) as unknown as AuthenticationResponseJSON;
   const id = field(response.id, /^[A-Za-z0-9_-]{1,1400}$/);
-  const account = store.db.query<Account, [string]>("SELECT * FROM accounts WHERE credential=?").get(id);
+  const key = store.db
+    .query<Credential, [string]>(
+      "SELECT * FROM passkeys WHERE credential=? AND owner NOT IN (SELECT owner FROM closed_accounts)",
+    )
+    .get(id);
   requireValue(
-    account?.public_key && (!session.account || session.account === account.id),
+    key && (!session.account || session.account === key.owner),
     "Passkey not recognized",
     403,
   );
@@ -107,36 +161,18 @@ async function login(store: Store, session: Session, body: Record<string, unknow
     expectedOrigin: store.settings.origin,
     expectedRPID: store.host,
     requireUserVerification: true,
-    credential: {
-      id,
-      counter: account.counter,
-      publicKey: Buffer.from(account.public_key, "base64url"),
-    },
+    credential: { id, counter: key.counter, publicKey: Buffer.from(key.public_key, "base64url") },
   }).catch(() => null);
   requireValue(verification?.verified, "Passkey verification failed", 403);
-  const { changes } = store.db.run("UPDATE accounts SET counter=? WHERE id=? AND counter=?", [
-    verification.authenticationInfo.newCounter,
-    account.id,
-    account.counter,
-  ]);
-  requireValue(changes === 1, "Retry passkey verification", 409);
-  return account.id;
-}
-
-export async function finishPasskey(
-  store: Store,
-  session: Session,
-  body: Record<string, unknown>,
-  enroll: boolean,
-) {
-  const id = await (enroll ? register : login)(store, session, body);
-  const token = randomId();
-  store.db.run("DELETE FROM sessions WHERE digest=?", [session.digest]);
-  store.db.run("INSERT INTO sessions (digest,account,expires,fresh_until) VALUES(?,?,?,?)", [
-    digest(token),
-    id,
-    store.now() + 12 * hour,
-    store.now() + 5 * minute,
-  ]);
-  return token;
+  return store.db
+    .transaction(() => {
+      checkLive(store, session);
+      const { changes } = store.db.run(
+        "UPDATE passkeys SET counter=?,last_used=? WHERE id=? AND counter=? AND owner NOT IN (SELECT owner FROM closed_accounts)",
+        [verification.authenticationInfo.newCounter, store.now(), key.id, key.counter],
+      );
+      requireValue(changes === 1, "Retry passkey verification", 409);
+      return issue(store, session, key.owner, key.id);
+    })
+    .immediate();
 }

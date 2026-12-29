@@ -1,3 +1,5 @@
+import { security, removePasskey, revokeOthers } from "./security";
+import { closeAccount, exportAccount } from "./account-data";
 import { acceptRenewal, subscription } from "./subscription";
 import { checkNotices } from "./notices";
 import { requireMonitoring } from "./terms";
@@ -53,7 +55,12 @@ function sessionFor(store: Store, req: Request): Session {
   const session = digest(pair?.slice(cookieName.length + 1) ?? "");
   return (
     store.db
-      .query<Session, [string, number]>("SELECT * FROM sessions WHERE digest=? AND expires>?")
+      .query<
+        Session,
+        [string, number]
+      >(`SELECT * FROM sessions s WHERE digest=? AND expires>? AND (fresh_until=0 OR EXISTS (
+       SELECT 1 FROM session_keys k JOIN passkeys p ON p.id=k.passkey WHERE k.digest=s.digest AND p.owner=s.account
+      ))`)
       .get(session, store.now()) ?? { digest: "", account: null, signup: null, fresh_until: 0 }
   );
 }
@@ -87,9 +94,11 @@ async function post(store: Store, req: Request, path: string, disconnect: (id: s
     case "/api/signup/verify":
       return cookie(store, verifyRecipient(store, session, body));
     case "/api/passkey/begin":
-      return json(await beginPasskey(store, session, body.enroll === true));
-    case "/api/passkey/finish":
-      return cookie(store, await finishPasskey(store, session, body, body.enroll === true));
+      return json(await beginPasskey(store, session, body));
+    case "/api/passkey/finish": {
+      const maybeToken = await finishPasskey(store, session, body);
+      return maybeToken ? cookie(store, maybeToken) : json({});
+    }
     case "/api/logout":
       store.db.run("DELETE FROM sessions WHERE digest=?", [session.digest]);
       return cookie(store, "");
@@ -97,9 +106,24 @@ async function post(store: Store, req: Request, path: string, disconnect: (id: s
   const { id } = authenticated(
     store,
     session,
-    path.startsWith("/api/pair") || path === "/api/revoke" || path === "/api/renewals",
+    path.startsWith("/api/account/") ||
+      path.startsWith("/api/security/") ||
+      path.startsWith("/api/pair") ||
+      path === "/api/revoke" ||
+      path === "/api/renewals",
   );
   switch (path) {
+    case "/api/account/export":
+      return json(exportAccount(store, id));
+    case "/api/account/close":
+      for (const device of closeAccount(store, id, body)) disconnect(device);
+      return cookie(store, "");
+    case "/api/security/remove":
+      removePasskey(store, id, session, body.id);
+      return json({});
+    case "/api/security/revoke-others":
+      revokeOthers(store, id, session);
+      return json({});
     case "/api/renewals":
       return json(await beginRenewal(store, id, body), 201);
     case "/api/renewals/status":
@@ -132,6 +156,10 @@ async function post(store: Store, req: Request, path: string, disconnect: (id: s
 function get(store: Store, req: Request, url: URL) {
   if (url.pathname === "/api/health") return json({ ok: true });
   if (url.pathname === "/api/session") return json(state(store, sessionFor(store, req)));
+  if (url.pathname === "/api/security") {
+    const session = sessionFor(store, req);
+    return json(security(store, authenticated(store, session).id, session));
+  }
   if (url.pathname === "/api/subscription")
     return json(subscription(store, authenticated(store, sessionFor(store, req)).id));
   if (url.pathname === "/api/fleet" || url.pathname === "/api/export") {

@@ -62,7 +62,7 @@ export function checkNotices(store: Store) {
   db.transaction(() => {
     const candidates = db
       .query<{ owner: string; expires: number; grace: number }, [number, number, number, number]>(
-        "SELECT owner,expires,coalesce(grace,?) AS grace FROM subscriptions WHERE expires+coalesce(grace,?)>=? AND expires<=?",
+        "SELECT owner,expires,coalesce(grace,?) AS grace FROM subscriptions WHERE owner NOT IN (SELECT owner FROM closed_accounts) AND expires+coalesce(grace,?)>=? AND expires<=?",
       )
       .all(policy.grace, policy.grace, now() - day, now() + 7 * day);
     for (const { owner, expires, grace } of candidates) {

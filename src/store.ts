@@ -45,12 +45,29 @@ export function openStore(settings: Settings) {
   const db = new Database(settings.dbPath, { create: true, strict: true });
   db.exec(readFileSync(new URL("schema.sql", import.meta.url), "utf8"));
   const { now } = settings;
-  // Enrolled pilot accounts get one trial on migration. Pending signups start at enrollment.
-  db.run(
-    `INSERT INTO subscriptions(owner,expires)
-    SELECT id,? FROM accounts WHERE credential IS NOT NULL ON CONFLICT(owner) DO NOTHING`,
-    [now() + trialDuration],
-  );
+  // Move legacy credentials once and expire sessions whose authenticator cannot be identified.
+  db.transaction(() => {
+    const legacy = db
+      .query<{ id: string }, []>(
+        "SELECT id FROM accounts WHERE credential IS NOT NULL AND public_key IS NOT NULL",
+      )
+      .all();
+    for (const { id } of legacy) {
+      db.run(
+        `INSERT INTO passkeys(id,owner,credential,public_key,counter,name)
+        SELECT ?,id,credential,public_key,coalesce(counter,0),'Original passkey' FROM accounts WHERE id=?`,
+        [randomId(), id],
+      );
+      db.run("UPDATE accounts SET credential=id,public_key=NULL,counter=NULL WHERE id=?", [id]);
+      db.run("DELETE FROM sessions WHERE account=?", [id]);
+    }
+    db.run(
+      `INSERT INTO subscriptions(owner,expires)
+      SELECT id,? FROM accounts WHERE credential IS NOT NULL AND id NOT IN (SELECT owner FROM closed_accounts)
+      ON CONFLICT(owner) DO NOTHING`,
+      [now() + trialDuration],
+    );
+  }).immediate();
   function challenge(purpose: string, binding: string) {
     const nonce = randomId();
     db.run("INSERT INTO challenges VALUES(?,?,?,?)", [nonce, purpose, binding, now() + 3 * minute]);

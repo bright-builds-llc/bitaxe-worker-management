@@ -15,20 +15,22 @@ export async function request<T>(route: string, maybeBody?: Record<string, unkno
         }
       : {},
   );
+  if (res.status === 401 && route.startsWith("fleet?")) location.reload();
   const result = await res.json();
   if (!res.ok) throw new Error(result.error ?? "Request failed");
   return result;
 }
 
-export async function passkey(enroll: boolean) {
+export async function passkey(enroll: boolean, maybeName?: string) {
+  const operation = { enroll, add: maybeName !== undefined, name: maybeName };
   const optionsJSON = await request<
     Awaited<Parameters<typeof startRegistration>[0]["optionsJSON"]> &
       Parameters<typeof startAuthentication>[0]["optionsJSON"]
-  >("passkey/begin", { enroll });
+  >("passkey/begin", operation);
   const response = await (enroll
     ? startRegistration({ optionsJSON })
     : startAuthentication({ optionsJSON }));
-  await request("passkey/finish", { enroll, challenge: optionsJSON.challenge, response });
+  await request("passkey/finish", { ...operation, challenge: optionsJSON.challenge, response });
 }
 
 export async function unlockSignup(actionReference: string) {

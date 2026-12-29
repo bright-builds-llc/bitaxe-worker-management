@@ -47,9 +47,38 @@ export function checkContinuity(db: Database, at: number) {
   );
   rejectRows(
     db,
-    `SELECT id,email,credential,public_key FROM baseline.accounts WHERE credential IS NOT NULL
+    `SELECT id,email,credential,public_key FROM baseline.accounts WHERE credential IS NOT NULL AND id NOT IN (SELECT owner FROM closed_accounts)
     EXCEPT SELECT id,email,credential,public_key FROM accounts`,
     "Lost account binding",
+  );
+  rejectRows(
+    db,
+    `SELECT * FROM baseline.closed_accounts EXCEPT SELECT * FROM closed_accounts`,
+    "Reopened account",
+  );
+  rejectRows(
+    db,
+    `SELECT * FROM baseline.removed_keys EXCEPT SELECT * FROM removed_keys`,
+    "Lost retired key",
+  );
+  rejectRows(
+    db,
+    `SELECT 1 FROM closed_accounts c JOIN accounts a ON a.id=c.owner WHERE a.credential IS NOT NULL OR a.email!='closed:'||a.id OR EXISTS(SELECT 1 FROM passkeys p WHERE p.owner=c.owner) OR EXISTS(SELECT 1 FROM devices d WHERE d.owner=c.owner AND d.revoked IS NULL)`,
+    "Reopened account",
+  );
+  rejectRows(
+    db,
+    `SELECT id,owner,credential,public_key FROM baseline.passkeys b
+    WHERE NOT EXISTS (SELECT 1 FROM removed_keys r WHERE r.id=b.id AND r.owner=b.owner)
+    EXCEPT SELECT id,owner,credential,public_key FROM passkeys`,
+    "Lost passkey",
+  );
+  rejectRows(
+    db,
+    `SELECT 1 FROM passkeys p JOIN removed_keys r USING(id)
+    UNION ALL SELECT 1 FROM passkeys p JOIN baseline.passkeys b USING(id) WHERE p.counter<b.counter
+    UNION ALL SELECT 1 FROM passkeys p JOIN baseline.passkeys b USING(credential) WHERE p.id!=b.id`,
+    "Revived or regressed passkey",
   );
   rejectRows(
     db,
@@ -84,6 +113,12 @@ export function checkContinuity(db: Database, at: number) {
     `SELECT 1 FROM accounts a LEFT JOIN subscriptions s ON a.id=s.owner
      WHERE a.credential IS NOT NULL AND s.owner IS NULL`,
     "Missing enrolled subscription",
+  );
+  rejectRows(
+    db,
+    `SELECT 1 FROM accounts a WHERE a.credential IS NOT NULL AND
+       (a.credential!=a.id OR a.public_key IS NOT NULL OR NOT EXISTS(SELECT 1 FROM passkeys p WHERE p.owner=a.id))`,
+    "Missing active passkey",
   );
   const incompatible = db
     .query(
@@ -120,6 +155,8 @@ export interface Commitments {
   }[];
   consumedGrants: { actionReference: string; claimantKeyThumbprint: string }[];
   revokedDevices: string[];
+  removedKeys: string[];
+  closedAccounts: string[];
 }
 
 function requireMatch(actual: unknown[], expected: unknown[], reason: string) {
@@ -129,6 +166,19 @@ function requireMatch(actual: unknown[], expected: unknown[], reason: string) {
 
 /** Cross-check the delta against records retained outside management. Order is immaterial. */
 export function checkCommitments(db: Database, expected: Commitments) {
+  requireMatch(
+    db.query("SELECT id FROM removed_keys EXCEPT SELECT id FROM baseline.removed_keys").values().flat(),
+    expected.removedKeys,
+    "Passkey ledger mismatch",
+  );
+  requireMatch(
+    db
+      .query("SELECT owner FROM closed_accounts EXCEPT SELECT owner FROM baseline.closed_accounts")
+      .values()
+      .flat(),
+    expected.closedAccounts,
+    "Closure ledger mismatch",
+  );
   requireMatch(
     db
       .query(`SELECT ref,thumbprint FROM grants WHERE consumed=1

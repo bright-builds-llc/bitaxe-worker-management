@@ -25,7 +25,7 @@ bun run verify
 node scripts/browser-check.mjs
 ```
 
-The isolated Chrome check runs the built dashboard against a real service and disposable database. It uses a virtual passkey, three signed USB fixtures and synthetic history. It checks signup, email verification, pairing during the trial and grace period, CSV isolation and mobile width. After lapse it signs back in with the original passkey, exports retained history and revokes one miner. It then closes the renewal tab, restarts the service with the intent pending and checks that replaying a callback grants one extension. The simulated Gate never mines or proves work. Screenshots are in `.codex/checks/`.
+The isolated Chrome check runs the built dashboard against a real service and disposable database. It uses two independent virtual passkeys, three signed USB fixtures and synthetic history. It checks signup, email verification, pairing during the trial and grace period, CSV isolation and mobile width. After removing the original passkey and checking that the lost key can no longer sign in, it uses the backup during lapse, exports retained history and revokes one miner. It then closes the renewal tab, restarts the service with the intent pending and checks that replaying a callback grants one extension. The simulated Gate never mines or proves work. Screenshots are in `.codex/checks/`.
 
 The Bun suite exercises the WebSocket route with paired relays and uses the firmware team's signed test vectors. A controlled clock and disposable SQLite database exercise retention, incident and subscription boundaries, notice delivery after outages, and overlapping status checks and callbacks.
 
@@ -68,7 +68,15 @@ Expose `/`, `/signup`, `/assets/*`, and public `/api/*` routes behind TLS. Pass 
 1. The protected backend sends an authenticated `POST /api/internal/grants` with `Authorization: Bearer <BWG_GRANT_SECRET>` and JSON fields `actionReference` (`action_` plus 32 lowercase hex digits) and `claimantKeyThumbprint` (the unpadded base64url RFC 7638 SHA-256 thumbprint). Durable acceptance returns HTTP 200 with `{"accepted":true}`. Retries cannot reopen a spent or expired grant. A different claimant receives HTTP 409.
 1. Redirect the same browser to `/signup?actionReference=…`. Serve an ES module at `/reference/signup-bridge.js` that exports `signSignup(actionReference, message)`. It must use the existing claimant key to return `{publicKey, signature}` containing a public P-256 JWK and a raw 64-byte ECDSA/SHA-256 signature in unpadded base64url. The single-use signed UTF-8 challenge joins `bitaxe-signup-v1`, the public origin, reference and nonce with line feeds and no trailing newline.
 1. The session expires ten minutes after grant creation. A single recipient wins the binding transaction. Retries preserve the same outbox entry. Five code attempts are allowed. Verification opens passkey enrollment for new accounts. Existing users must sign in with their saved passkey. Email alone never replaces a passkey.
-1. Sign in with a user-verified discoverable passkey. Pairing and revocation require verification within five minutes. Sessions expire in twelve hours. This pilot supports one passkey per account. Recovery, ownership transfer and paid service are future work.
+1. Sign in with a user-verified discoverable passkey. Pairing and revocation require verification within five minutes. Sessions expire in twelve hours. Use **Account settings** to register a separate backup before relying on hosted monitoring.
+
+## Recovering access and controlling sessions
+
+1. Choose **Account settings**, enter a unique name such as `Travel key` and select **Verify before adding**. Verify an existing passkey, then select **Save backup passkey** and choose an independently accessible device or provider. Test it in another browser. Each account supports up to eight keys. Adding one leaves the trial and fleet unchanged.
+1. If one passkey is lost, sign in with a different registered passkey. Remove the lost one and verify with the key you kept. The service rejects removal of the current or last key. Removal ends every session using that key. **End other sessions** signs out all other browsers on this account, including sessions using the same key.
+1. If every passkey is lost, keep changes blocked and escalate to the pilot operator. Email codes, work grants, staff intervention and miner access cannot replace a registered passkey. For privacy, deletion and secondhand miners, see [Account data and closure](ACCOUNT-DATA.md).
+
+`GET /api/security` lists key names, opaque handles and session expiry times. The management routes require verification within five minutes. Backup registration uses `POST /api/passkey/begin` and `POST /api/passkey/finish` with `enroll`, `add` and `name`. Both flags must be true. Removal sends the selected handle to `POST /api/security/remove`. Use `POST /api/security/revoke-others` to keep only the calling session.
 
 ## Account renewal on isolated regtest
 
@@ -88,7 +96,7 @@ Enforcement keeps full access for seven days starting at the exact expiry instan
 
 Scheduled notices cover seven days and one day before expiry, grace entry and lapse. The scheduler checks once per minute. It skips missed days, deduplicates by term and suppresses obsolete reminders on renewal. Receipt and service notifications use the existing in-app and mail channels. Separate device notices remain tied to each miner.
 
-Deploy the receiver before enabling Gate issuance. Rehearse with a disposable account and `MAIL_MODE=local` first. To roll back, disable starts on both services, disable enforcement, retain the compatible receiver and resolve pending outcomes. Keep the subscription tables, receipt history, consumed references, sessions and pairings intact.
+Deploy the receiver before enabling Gate issuance. Rehearse with a disposable account and `MAIL_MODE=local` first. To roll back, disable starts on both services, disable enforcement, retain the compatible receiver and resolve pending outcomes. Preserve subscriptions, receipts, consumed references, credential changes, closure records and pairings. Follow the [receiver-only rollback procedure](RECOVERY.md#roll-back-a-compatible-receiver).
 
 ### Delivery and reconciliation
 

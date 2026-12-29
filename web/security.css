@@ -1,0 +1,25 @@
+.account-settings {
+  max-width: 780px;
+  overflow-wrap: anywhere;
+}
+.account-settings h3 {
+  border-top: 1px solid var(--line);
+  padding-top: 20px;
+  margin: 24px 0 12px;
+}
+.account-settings p {
+  color: var(--muted);
+  margin: 12px 0;
+}
+.account-settings .warn {
+  color: var(--amber);
+}
+.account-settings .credential-item {
+  background: var(--bg);
+  padding: 12px 16px;
+  margin: 12px 0;
+  border-radius: 10px;
+}
+.account-settings .credential-item strong {
+  display: block;
+}

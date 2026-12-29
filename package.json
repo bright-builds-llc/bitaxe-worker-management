@@ -9,8 +9,8 @@
     "test": "bun test test/",
     "typecheck": "tsc --noEmit",
     "build": "vite build",
-    "format": "biome format --write src web test scripts/simulate.ts scripts/browser-check.mjs vite.config.ts",
-    "lint": "biome lint src web test scripts/simulate.ts scripts/browser-check.mjs vite.config.ts",
+    "format": "biome format --write src web test scripts/simulate.ts scripts/*.mjs vite.config.ts",
+    "lint": "biome lint src web test scripts/simulate.ts scripts/*.mjs vite.config.ts",
     "simulate": "bun scripts/simulate.ts",
     "verify": "bun run lint && bun run typecheck && bun run build && bun run test && bun scripts/bright-builds-check.ts all",
     "browser": "bun run build && node scripts/browser-check.mjs"

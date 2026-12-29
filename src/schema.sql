@@ -68,3 +68,25 @@ CREATE TABLE IF NOT EXISTS relay_activity (
  device TEXT PRIMARY KEY REFERENCES devices(id), reconnects INTEGER NOT NULL,
  counter_resets INTEGER NOT NULL
 );
+
+-- An enrolled account retains a non-login marker in the legacy credential column.
+CREATE TABLE IF NOT EXISTS closed_accounts (
+ owner TEXT PRIMARY KEY REFERENCES accounts(id), closed INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS passkeys (
+ id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES accounts(id),
+ credential TEXT UNIQUE NOT NULL, public_key TEXT NOT NULL, counter INTEGER NOT NULL,
+ name TEXT COLLATE NOCASE NOT NULL, created INTEGER, last_used INTEGER,
+ UNIQUE(owner,name)
+);
+CREATE TABLE IF NOT EXISTS session_keys (
+ digest TEXT PRIMARY KEY REFERENCES sessions(digest) ON DELETE CASCADE,
+ passkey TEXT NOT NULL REFERENCES passkeys(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS removed_keys (
+ id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES accounts(id)
+);
+CREATE TRIGGER IF NOT EXISTS remove_sessions BEFORE DELETE ON passkeys BEGIN
+ DELETE FROM sessions WHERE digest IN (SELECT digest FROM session_keys WHERE passkey=OLD.id);
+ INSERT INTO removed_keys(id,owner) VALUES(OLD.id,OLD.owner);
+END;

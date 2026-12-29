@@ -120,7 +120,7 @@ function Welcome(props: { refresh: () => Promise<void>; enroll: boolean }) {
           </Match>
           <Match when={step() === "home" || step() === "existing"}>
             <h2>Sign in</h2>
-            <p>Use the passkey you saved when creating your account.</p>
+            <p>Use a registered passkey, including a backup if you lost your usual device.</p>
             <button
               type="button"
               class="primary"

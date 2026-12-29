@@ -1,12 +1,15 @@
+import { verifyAccountData } from "./account-check.mjs";
+import { authenticator, verifyBackup } from "./browser-passkeys.mjs";
+import { predecessor, receivePending, preparePredecessor } from "./browser-rollback.mjs";
 // Isolated, synthetic data only. Both the callback and the USB transport require real signatures.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { createServer as httpServer } from "node:http";
 import { generateKeyPairSync, sign, randomBytes, createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -60,33 +63,6 @@ const gate = httpServer(async (req, res) => {
 });
 await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
 const rollback = process.argv.includes("--rollback");
-const predecessor = "6c1ddf1ac43b41ebd0671557c47a5c784b127378";
-const earlier = join(temp, "predecessor");
-function prepareRollback() {
-  execFileSync("git", [
-    "diff",
-    "--exit-code",
-    "--quiet",
-    predecessor,
-    "--",
-    "src/schema.sql",
-    "bun.lock",
-    "package.json",
-  ]);
-  mkdirSync(earlier);
-  const archive = execFileSync("git", [
-    "archive",
-    predecessor,
-    "src",
-    "web",
-    "package.json",
-    "vite.config.ts",
-    "tsconfig.json",
-  ]);
-  execFileSync("tar", ["-xf", "-", "-C", earlier], { input: archive });
-  symlinkSync(join(process.cwd(), "node_modules"), join(earlier, "node_modules"), "dir");
-  execFileSync("bun", ["run", "build"], { cwd: earlier });
-}
 let server;
 async function launchServer(starts = true, cwd = process.cwd()) {
   server = spawn("bun", ["src/main.ts"], {
@@ -138,8 +114,7 @@ async function stopServer() {
 
 let browser, db;
 try {
-  if (rollback) prepareRollback();
-  await launchServer();
+  await launchServer(true, rollback ? preparePredecessor(temp) : process.cwd());
   db = new DatabaseSync(dbPath);
   browser = await chromium.launch({ channel: "chrome", headless: true });
   const ctx = await browser.newContext({
@@ -151,17 +126,7 @@ try {
   const issues = [];
   page.on("pageerror", (err) => issues.push(err.message));
   const cdp = await ctx.newCDPSession(page);
-  await cdp.send("WebAuthn.enable");
-  await cdp.send("WebAuthn.addVirtualAuthenticator", {
-    options: {
-      protocol: "ctap2",
-      transport: "internal",
-      hasResidentKey: true,
-      hasUserVerification: true,
-      isUserVerified: true,
-      automaticPresenceSimulation: true,
-    },
-  });
+  const primary = await authenticator(cdp);
   const claim = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const { x, y } = claim.publicKey.export({ format: "jwk" });
   const publicKey = { crv: "P-256", kty: "EC", x, y };
@@ -244,6 +209,19 @@ try {
   await page.getByText("30-day trial").waitFor();
   const trial = db.prepare("SELECT expires FROM subscriptions").get().expires;
   assert(Math.abs(trial - Date.now() - 30 * 86400000) < 60000);
+  if (rollback) {
+    assert(db.prepare("SELECT public_key FROM accounts").get().public_key);
+    await stopServer();
+    await launchServer();
+    assert.equal(db.prepare("SELECT public_key FROM accounts").get().public_key, null);
+    assert.equal(db.prepare("SELECT count(*) n FROM passkeys").get().n, 1);
+    assert.equal((await page.request.get(`${origin}/api/fleet`)).status(), 401);
+    await page.reload();
+    await page.getByText("Sign in with a passkey").click();
+    await page.getByText("Your fleet").waitFor();
+    assert.equal(db.prepare("SELECT expires FROM subscriptions").get().expires, trial);
+  }
+  await verifyBackup(page, cdp, primary, db);
   async function pair(name) {
     await page.getByRole("button", { name: "+ Pair miner" }).click();
     await page.getByLabel("Miner name").fill(name);
@@ -429,9 +407,6 @@ try {
       assert.equal(db.prepare("SELECT expires FROM subscriptions").get().expires, expired);
     };
     await verifyStopped();
-    await stopServer();
-    await launchServer(false, earlier);
-    await verifyStopped();
   }
   await page.reload();
   await page.getByText("Monitoring paused", { exact: true }).waitFor();
@@ -448,6 +423,19 @@ try {
     policyId: "subscription_renewal_v1",
     environment: "regtest",
   };
+  if (rollback) {
+    const identities = () => db.prepare("SELECT id,owner,counter FROM passkeys").all();
+    const before = identities();
+    const sessions = () => db.prepare("SELECT digest,account FROM sessions ORDER BY digest").all();
+    const active = sessions();
+    await stopServer();
+    receivePending(temp, dbPath, secret, result);
+    assert.deepEqual(identities(), before);
+    assert.deepEqual(sessions(), active);
+    assert.equal(db.prepare("SELECT count(*) n FROM removed_keys").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM renewal_receipts").get().n, 1);
+    await launchServer(false);
+  }
   for (let i = 0; i < 2; i++) {
     const response = await fetch(`${origin}/api/internal/renewals`, {
       method: "POST",
@@ -486,6 +474,7 @@ try {
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByText("Revoke", { exact: true }).first().click();
   await page.waitForFunction(() => document.querySelectorAll("tbody tr").length === 1);
+  await verifyAccountData(page, db);
   assert.deepEqual(issues, []);
   if (rollback) console.log("Recovered one pending action on compatible receiver", predecessor);
   console.log(

@@ -80,7 +80,13 @@ export function testServer(dbPath = ":memory:", options = { startAt: Date.now(),
       now + 1e10,
       now + 1e10,
     ]);
-    return { id, cookie: `fleet=${token}` };
+    const keyId = randomId();
+    svc.store.db.run(
+      "INSERT INTO passkeys(id,owner,credential,public_key,counter,name) VALUES(?,?,?,?,0,?)",
+      [keyId, id, randomId(), randomId(), "Original passkey"],
+    );
+    svc.store.db.run("INSERT INTO session_keys VALUES(?,?)", [digest(token), keyId]);
+    return { id, keyId, cookie: `fleet=${token}` };
   }
   return {
     ...svc,
